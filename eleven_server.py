@@ -35,6 +35,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 import shutil
 import sqlite3
+import tempfile
 import threading
 from typing import Any, Dict, List, Optional
 
@@ -275,6 +276,10 @@ async def _run_tts(voice_id: str, body: TTSRequest, output_format: str) -> tuple
     voice = _state["voices"].get(voice_id)
     if not voice:
         raise _err(404, "voice_not_found", f"Voice '{voice_id}' not found.")
+    return await _run_tts_voice(voice, voice_id, body, output_format)
+
+
+async def _run_tts_voice(voice: dict, voice_id: str, body: TTSRequest, output_format: str) -> tuple[bytes, str, str]:
     text = body.text.strip()
     if not text:
         raise _err(422, "empty_text", "text must not be empty.")
@@ -429,12 +434,12 @@ async def admin_usage(window: str = Query("24h"), x_admin_key: Optional[str] = H
                       SUM(status BETWEEN 400 AND 499 AND status!=429),
                       SUM(status>=500),
                       SUM(chars), SUM(audio_sec), MAX(ts)
-               FROM requests WHERE ts>=? AND endpoint LIKE '/v1/text-to-speech/%' GROUP BY key_label""",
+               FROM requests WHERE ts>=? AND (endpoint LIKE '/v1/text-to-speech/%' OR endpoint='/v1/voices/preview') GROUP BY key_label""",
             (since,),
         ).fetchall()
         lats = {}
         for lbl, lat in _db.execute(
-            "SELECT key_label, latency FROM requests WHERE ts>=? AND status BETWEEN 200 AND 299 AND endpoint LIKE '/v1/text-to-speech/%'",
+            "SELECT key_label, latency FROM requests WHERE ts>=? AND status BETWEEN 200 AND 299 AND (endpoint LIKE '/v1/text-to-speech/%' OR endpoint='/v1/voices/preview')",
             (since,),
         ):
             lats.setdefault(lbl, []).append(lat)
@@ -469,7 +474,7 @@ async def admin_timeline(window: str = Query("24h"), bucket: str = Query("hour")
     if not size:
         raise _err(422, "invalid_bucket", "bucket must be minute, hour or day.")
     q = """SELECT CAST(ts/? AS INTEGER)*? AS b, key_label, COUNT(*), SUM(status BETWEEN 200 AND 299)
-           FROM requests WHERE ts>=? AND endpoint LIKE '/v1/text-to-speech/%'"""
+           FROM requests WHERE ts>=? AND (endpoint LIKE '/v1/text-to-speech/%' OR endpoint='/v1/voices/preview')"""
     args: list = [size, size, _since(window)]
     if key:
         q += " AND key_label=?"
@@ -525,6 +530,58 @@ async def admin_dashboard():
     return _DASH  # page itself holds no data; it calls /admin/usage with your admin key
 
 
+async def _read_reference(files: List[UploadFile]) -> np.ndarray:
+    """Decode + validate uploaded reference audio (mono 48 kHz, capped length). Empty array if no files."""
+    parts = []
+    for f in files:
+        data = await f.read()
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise _err(422, "file_too_large", f"Each file must be under {MAX_UPLOAD_BYTES // 1024 // 1024} MB.")
+        parts.append(await asyncio.to_thread(decode_to_mono, data))
+    if not parts:
+        return np.zeros(0, dtype=np.float32)
+    wav = np.concatenate(parts)[: 48000 * MAX_REF_SECONDS]
+    if len(wav) < 48000 * 2:
+        raise _err(422, "audio_too_short", "Provide at least ~3 seconds of clean speech.")
+    return wav
+
+
+@app.post("/v1/voices/preview")
+async def preview_voice(
+    text: str = Form(...),
+    files: Optional[List[UploadFile]] = File(None),
+    control: Optional[str] = Form(None),
+    prompt_text: Optional[str] = Form(None),
+    seed: Optional[int] = Form(None),
+    speed: float = Form(1.0),
+    ambience: bool = Form(False),
+    ambience_db: float = Form(-30.0),
+    output_format: str = Query("mp3_44100_128"),
+    xi_api_key: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+):
+    """Try a voice WITHOUT saving it: the recording lives in a temp folder for this request only."""
+    check_key(xi_api_key, authorization)
+    files = [f for f in (files or []) if f.filename]
+    if not files and not (control or "").strip():
+        raise _err(422, "missing_input", "Upload audio file(s) to clone a voice, or give a 'control' description to design one.")
+    wav = await _read_reference(files)
+    body = TTSRequest(
+        text=text, seed=seed if seed is not None else 42,
+        voice_settings=VoiceSettings(speed=speed, ambience=ambience, ambience_db=ambience_db),
+    )
+    with tempfile.TemporaryDirectory(prefix="goonj_preview_") as tmp:  # deleted even on errors
+        voice = {"reference_wav": None, "prompt_text": "", "control": (control or "").strip(), "seed": body.seed}
+        if len(wav):
+            import soundfile as sf
+
+            ref = Path(tmp) / "reference.wav"
+            sf.write(str(ref), wav, 48000, subtype="PCM_16")
+            voice.update(reference_wav=str(ref), prompt_text=(prompt_text or "").strip())
+        audio, mime, rid = await _run_tts_voice(voice, "preview", body, output_format)
+    return Response(audio, media_type=mime, headers={"request-id": rid})
+
+
 @app.post("/v1/voices/add")
 async def add_voice(
     name: str = Form(...),
@@ -543,15 +600,8 @@ async def add_voice(
     files = [f for f in (files or []) if f.filename]
     if not files and not (control or "").strip():
         raise _err(422, "missing_input", "Upload audio file(s) to clone a voice, or give a 'control' description to design one.")
-    parts = []
-    for f in files:
-        data = await f.read()
-        if len(data) > MAX_UPLOAD_BYTES:
-            raise _err(422, "file_too_large", f"Each file must be under {MAX_UPLOAD_BYTES // 1024 // 1024} MB.")
-        parts.append(await asyncio.to_thread(decode_to_mono, data))
-    wav = np.concatenate(parts)[: 48000 * MAX_REF_SECONDS] if parts else np.zeros(0, dtype=np.float32)
-    if parts and len(wav) < 48000 * 2:
-        raise _err(422, "audio_too_short", "Provide at least ~3 seconds of clean speech.")
+    wav = await _read_reference(files)
+    parts = [wav] if len(wav) else []
     try:
         lab = json.loads(labels) if labels else {}
     except json.JSONDecodeError:

@@ -1,6 +1,6 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { toast } from "sonner"
-import { Loader2, Mic, Sparkles, Wand2 } from "lucide-react"
+import { Headphones, Loader2, Mic, Sparkles, Wand2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -21,12 +21,20 @@ export function CreateVoiceDialog({
   const [file, setFile] = useState<File | null>(null)
   const [saving, setSaving] = useState(false)
 
-  async function save() {
-    if (!name.trim()) return toast.error("Give the voice a name.")
-    if (mode === "design" && !control.trim()) return toast.error("Describe the voice you want.")
-    if (mode === "clone" && !file) return toast.error("Upload a recording to clone.")
+  const [previewText, setPreviewText] = useState("Namaste, main aapki kaise madad kar sakta hoon?")
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null)
+  const [previewing, setPreviewing] = useState(false)
+
+  // A preview belongs to the inputs it was made from: drop it when they change or the dialog closes.
+  useEffect(() => {
+    setPreviewUrl((old) => { if (old) URL.revokeObjectURL(old); return null })
+  }, [mode, control, transcript, file, open])
+
+  // Fields shared by "preview" and "save". Returns null (after a toast) when something is missing.
+  function buildForm(): FormData | null {
+    if (mode === "design" && !control.trim()) { toast.error("Describe the voice you want."); return null }
+    if (mode === "clone" && !file) { toast.error("Upload a recording to clone."); return null }
     const fd = new FormData()
-    fd.append("name", name.trim())
     if (mode === "design") {
       fd.append("control", control.trim())
     } else {
@@ -34,6 +42,35 @@ export function CreateVoiceDialog({
       if (transcript.trim()) fd.append("prompt_text", transcript.trim())
       if (control.trim()) fd.append("control", control.trim())
     }
+    return fd
+  }
+
+  async function preview() {
+    if (!previewText.trim()) return toast.error("Enter a line to preview.")
+    const fd = buildForm()
+    if (!fd) return
+    fd.append("text", previewText.trim())
+    setPreviewing(true)
+    try {
+      const res = await fetch("/v1/voices/preview", { method: "POST", body: fd })
+      if (!res.ok) {
+        const d = await res.json().catch(() => null)
+        throw new Error(d?.detail?.message ?? `Preview failed (${res.status})`)
+      }
+      const blob = await res.blob()
+      setPreviewUrl((old) => { if (old) URL.revokeObjectURL(old); return URL.createObjectURL(blob) })
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Preview failed")
+    } finally {
+      setPreviewing(false)
+    }
+  }
+
+  async function save() {
+    if (!name.trim()) return toast.error("Give the voice a name.")
+    const fd = buildForm()
+    if (!fd) return
+    fd.append("name", name.trim())
     setSaving(true)
     try {
       const r = await api<{ voice_id: string }>("/v1/voices/add", { method: "POST", body: fd })
@@ -51,10 +88,10 @@ export function CreateVoiceDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="max-h-[92vh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>New voice</DialogTitle>
-          <DialogDescription>Design a voice from a description, or clone one from a recording. You get a voice ID to use anywhere.</DialogDescription>
+          <DialogDescription>Design a voice from a description, or clone one from a recording. Preview it first, save only if you like it.</DialogDescription>
         </DialogHeader>
         <Tabs value={mode} onValueChange={(v) => setMode(v as "design" | "clone")}>
           <TabsList variant="line" className="w-full">
@@ -62,7 +99,7 @@ export function CreateVoiceDialog({
             <TabsTrigger value="clone" className="flex-1 gap-2"><Mic className="size-4" /> Clone</TabsTrigger>
           </TabsList>
           <TabsContent value="design" className="mt-5 space-y-4">
-            <Field label="Voice description" hint="E.g. “Mature male, calm and authoritative, warm tone, moderate pace”.">
+            <Field label="Voice description" hint="Be specific, e.g. “Mature male, calm and authoritative, warm tone, moderate pace”. One-word descriptions can sound weak.">
               <Textarea rows={3} className="rounded-2xl" value={control} onChange={(e) => setControl(e.target.value)} />
             </Field>
           </TabsContent>
@@ -78,10 +115,22 @@ export function CreateVoiceDialog({
             </Field>
           </TabsContent>
         </Tabs>
+
+        <div className="space-y-3 rounded-2xl border bg-muted/40 p-4">
+          <Field label="Try it first" hint="Nothing is stored — the recording is used for this preview only, then discarded.">
+            <Input className="h-11 rounded-full bg-background" value={previewText} onChange={(e) => setPreviewText(e.target.value)} />
+          </Field>
+          <Button variant="outline" disabled={previewing || saving} onClick={preview} className="h-11 w-full rounded-full bg-background">
+            {previewing ? <Loader2 className="size-4 animate-spin" /> : <Headphones className="size-4" />}
+            {previewing ? "Generating preview…" : "Preview (not saved)"}
+          </Button>
+          {previewUrl && <audio controls autoPlay src={previewUrl} className="w-full" />}
+        </div>
+
         <Field label="Voice name">
           <Input className="h-11 rounded-full" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Narrator" />
         </Field>
-        <Button disabled={saving} onClick={save} className="h-11 w-full rounded-full">
+        <Button disabled={saving || previewing} onClick={save} className="h-11 w-full rounded-full">
           {saving ? <Loader2 className="size-4 animate-spin" /> : <Sparkles className="size-4" />} Save voice
         </Button>
       </DialogContent>
