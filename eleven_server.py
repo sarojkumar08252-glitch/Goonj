@@ -217,6 +217,93 @@ def synth(voice: dict, text: str, speed: float, seed: Optional[int], opts: Optio
     return np.clip(wav, -1.0, 1.0), sr
 
 
+# ----------------------------------------------------------------- script markup
+# Plain text behaves exactly as before. "Script mode" switches on only when the text has
+#   [pause 0.5]  or  <break time="0.5s" />   -> that much silence
+#   a line starting with (style)             -> style applies to that line only
+# In script mode every line is generated separately (the model takes one style per run),
+# the same seed keeps the voice identical, and silence is placed between the pieces.
+_PAUSE_RE = re.compile(r"""\[\s*pause\s+([0-9]*\.?[0-9]+)\s*(ms|s)?\s*\]|<\s*break\s+time\s*=\s*["']([0-9]*\.?[0-9]+)\s*(ms|s)?["']\s*/?>""", re.I)
+_STYLE_RE = re.compile(r"^\s*\(([^()]{1,200})\)\s*")
+MAX_PAUSE_S = 5.0
+MAX_SEGMENTS = 40
+LINE_GAP_S = 0.25   # between two lines
+BLANK_GAP_S = 0.45  # extra for a blank line (paragraph break)
+
+
+def is_script(text: str) -> bool:
+    return bool(_PAUSE_RE.search(text)) or any(_STYLE_RE.match(l) for l in text.splitlines())
+
+
+def parse_script(text: str) -> list[tuple]:
+    """-> [("say", style|None, text), ("pause", seconds)]"""
+    items: list[tuple] = []
+    for line in text.split("\n"):
+        if not line.strip():
+            items.append(("pause", BLANK_GAP_S))
+            continue
+        style = None
+        m = _STYLE_RE.match(line)
+        if m:
+            style, line = m.group(1).strip(), line[m.end():]
+        pos = 0
+        for pm in _PAUSE_RE.finditer(line):
+            chunk = line[pos:pm.start()].strip()
+            if chunk:
+                items.append(("say", style, chunk))
+            val = float(pm.group(1) or pm.group(3))
+            unit = (pm.group(2) or pm.group(4) or "s").lower()
+            items.append(("pause", min(MAX_PAUSE_S, val / 1000 if unit == "ms" else val)))
+            pos = pm.end()
+        tail = line[pos:].strip()
+        if tail:
+            items.append(("say", style, tail))
+        items.append(("pause", LINE_GAP_S))
+    # merge neighbouring pauses, drop leading/trailing silence
+    merged: list[tuple] = []
+    for it in items:
+        if it[0] == "pause" and merged and merged[-1][0] == "pause":
+            merged[-1] = ("pause", min(MAX_PAUSE_S, merged[-1][1] + it[1]))
+        else:
+            merged.append(it)
+    while merged and merged[0][0] == "pause":
+        merged.pop(0)
+    while merged and merged[-1][0] == "pause":
+        merged.pop()
+    return merged
+
+
+def synth_script(voice: dict, text: str, speed: float, seed: Optional[int], opts: Optional[dict] = None) -> tuple[np.ndarray, int]:
+    """Runs on the GPU thread. Falls back to a single synth() call for plain text."""
+    if not is_script(text):
+        return synth(voice, text, speed, seed, opts)
+    opts = dict(opts or {})
+    items = parse_script(text)
+    if sum(1 for i in items if i[0] == "say") > MAX_SEGMENTS:
+        raise ValueError(f"Script has more than {MAX_SEGMENTS} spoken parts.")
+    mix_ambience, amb_db = bool(opts.pop("ambience", False)), float(opts.get("ambience_db", -30.0))
+    seg_seed = seed if seed is not None else voice.get("seed", 42)
+    pieces: list[np.ndarray] = []
+    sr = 0
+    for it in items:
+        if it[0] == "pause":
+            if sr:
+                pieces.append(np.zeros(int(sr * it[1]), dtype=np.float32))
+            continue
+        _, style, chunk = it
+        seg_opts = dict(opts)
+        if style:
+            seg_opts["control"] = style
+        wav, sr = synth(voice, chunk, speed, seg_seed, seg_opts)
+        pieces.append(wav)
+    if not sr:
+        raise ValueError("Script has nothing to say.")
+    out = np.concatenate(pieces)
+    if mix_ambience:
+        out = mix_room_ambience(out, sr, amb_db)
+    return np.clip(out, -1.0, 1.0), sr
+
+
 # ----------------------------------------------------------------- app
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -287,6 +374,12 @@ async def _run_tts_voice(voice: dict, voice_id: str, body: TTSRequest, output_fo
         raise _err(422, "text_too_long", f"text exceeds {MAX_CHARS} characters.")
     if not _FMT.match(output_format):
         raise _err(422, "invalid_output_format", f"Unsupported output_format '{output_format}'.")
+    if is_script(text):
+        parts = sum(1 for i in parse_script(text) if i[0] == "say")
+        if parts == 0:
+            raise _err(422, "empty_script", "The script has nothing to say.")
+        if parts > MAX_SEGMENTS:
+            raise _err(422, "script_too_long", f"Script has {parts} spoken parts; the limit is {MAX_SEGMENTS}. Split it into several requests.")
     if _state["pending"] >= MAX_QUEUE:
         raise _err(429, "too_many_concurrent_requests", "Server queue is full, retry shortly.")
     speed = (body.voice_settings.speed if body.voice_settings and body.voice_settings.speed else 1.0)
@@ -303,7 +396,7 @@ async def _run_tts_voice(voice: dict, voice_id: str, body: TTSRequest, output_fo
             }
             if vs else {}
         )
-        wav, sr = await loop.run_in_executor(_gpu_pool, synth, voice, text, float(speed), body.seed, opts)
+        wav, sr = await loop.run_in_executor(_gpu_pool, synth_script, voice, text, float(speed), body.seed, opts)
         audio, mime = await asyncio.to_thread(encode_audio, wav, sr, output_format)
     except HTTPException:
         raise

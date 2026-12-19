@@ -39,6 +39,10 @@ const SETTINGS: [string, string, string][] = [
   ["inference_timesteps", "1 – 50", "Quality vs. speed."],
   ["stability, similarity_boost, style", "—", "Accepted for ElevenLabs compatibility; no effect."],
 ]
+const SCRIPT_EXAMPLE = `(Excited, higher pitch)Namaste doston! Aaj ka din bahut khaas hai. [pause 0.5] Taiyaar ho?
+
+(Calm, low and slow)Chaliye shuru karte hain... [pause 1]
+(Warm, soft ending, falling tone at the end)Dhanyavaad.`
 const FORMATS = "mp3_44100_128 (default), mp3_*, pcm_16000, pcm_24000, pcm_44100, ulaw_8000, wav_*"
 
 export default function ApiDocs() {
@@ -105,6 +109,22 @@ curl -X POST ${API_PUBLIC}/v1/voices/add -H "xi-api-key: YOUR_API_KEY" \\
           <CardDescription>Then only send the voice_id with each request.</CardDescription>
         </CardHeader>
         <CardContent><Code code={clone} /></CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Script markup</CardTitle>
+          <CardDescription>Control pauses, tone, pitch and the ending inside the text itself. Plain text is unchanged.</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <Code code={SCRIPT_EXAMPLE} />
+          <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
+            <li><code>(style)text</code> at the start of a line styles that line only: tone, pitch, pace, ending.</li>
+            <li><code>[pause 0.5]</code> or <code>&lt;break time="0.5s" /&gt;</code> inserts exact silence (max 5 s each).</li>
+            <li>A blank line is a paragraph pause. Punctuation also shapes pauses: <code>,</code> short, <code>.</code> medium, <code>...</code> long, <code>?</code> rising, <code>!</code> energetic.</li>
+            <li>Each line is generated separately with the same seed, so the voice stays the same. Up to 40 spoken parts per request.</li>
+          </ul>
+        </CardContent>
       </Card>
 
       <div className="grid gap-6 xl:grid-cols-2">

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { Link, useSearchParams } from "react-router-dom"
 import { toast } from "sonner"
 import { AudioLines, Download, Loader2, Mic, Play, Plus, Wand2 } from "lucide-react"
@@ -11,6 +11,8 @@ import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { Field, SliderRow, ToggleRow } from "@/components/field"
 import { CreateVoiceDialog } from "@/components/create-voice-dialog"
+import { ScriptToolbar } from "@/components/script-toolbar"
+import { summarize, type Edit } from "@/lib/script"
 import { useVoices } from "@/hooks/use-voices"
 
 const MAX_CHARS = 1000
@@ -22,6 +24,8 @@ export default function Studio() {
   const [dialog, setDialog] = useState(false)
 
   const [text, setText] = useState("Namaste, main aapki kaise madad kar sakta hoon?")
+  const taRef = useRef<HTMLTextAreaElement>(null)
+  const info = useMemo(() => summarize(text), [text])
   const [style, setStyle] = useState("")
   const [speed, setSpeed] = useState(1.0)
   const [ambience, setAmbience] = useState(false)
@@ -42,6 +46,21 @@ export default function Studio() {
 
   const voice = voices.find((v) => v.voice_id === voiceId)
   const items = useMemo(() => voices.map((v) => ({ value: v.voice_id, label: v.name })), [voices])
+
+  function getSelection() {
+    const el = taRef.current
+    return { value: text, start: el?.selectionStart ?? text.length, end: el?.selectionEnd ?? text.length }
+  }
+
+  function applyEdit(e: Edit) {
+    setText(e.value.slice(0, MAX_CHARS))
+    requestAnimationFrame(() => {
+      const el = taRef.current
+      if (!el) return
+      el.focus()
+      el.setSelectionRange(Math.min(e.start, MAX_CHARS), Math.min(e.end, MAX_CHARS))
+    })
+  }
 
   function pick(id: string) {
     setVoiceId(id)
@@ -114,12 +133,19 @@ export default function Studio() {
 
         <Card>
           <CardHeader>
-            <CardTitle>Text</CardTitle>
-            <CardDescription>{text.length}/{MAX_CHARS} characters</CardDescription>
+            <CardTitle>Script</CardTitle>
+            <CardDescription>
+              {text.length}/{MAX_CHARS} characters
+              {info.script && ` · script mode: ${info.styled} styled line${info.styled === 1 ? "" : "s"}, ${info.pauses} exact pause${info.pauses === 1 ? "" : "s"} (${info.pauseSeconds.toFixed(1)} s)`}
+            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-5">
-            <Textarea rows={6} maxLength={MAX_CHARS} className="min-h-36 rounded-2xl" value={text} onChange={(e) => setText(e.target.value)} />
-            <Field label="Style for this line (optional)" hint="E.g. “excited, slightly higher pitch” or “calm, slow, falling tone at the end”.">
+            <Textarea ref={taRef} rows={8} maxLength={MAX_CHARS} className="min-h-44 rounded-2xl font-mono text-sm leading-6" value={text} onChange={(e) => setText(e.target.value)} />
+            <p className="-mt-2 text-xs text-muted-foreground">
+              A line starting with <code>(style)</code> is spoken in that style, only for that line. <code>[pause 0.5]</code> adds exact silence. Plain text works as before.
+            </p>
+            <ScriptToolbar getSelection={getSelection} onEdit={applyEdit} />
+            <Field label="Default style for the whole script (optional)" hint="Used for lines without their own (style).">
               <Input className="h-11 rounded-full" value={style} onChange={(e) => setStyle(e.target.value)} />
             </Field>
           </CardContent>
