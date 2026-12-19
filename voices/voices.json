@@ -1,0 +1,12 @@
+{
+  "demo_voice": {
+    "name": "Demo voice (repo sample)",
+    "description": "Replace reference_wav with your own consented voice recording.",
+    "reference_wav": "examples/reference_speaker.wav",
+    "prompt_text": "",
+    "control": "Calm, warm, natural pace",
+    "seed": 42,
+    "cfg_value": 2.0,
+    "inference_timesteps": 10
+  }
+}

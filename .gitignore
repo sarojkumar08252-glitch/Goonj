@@ -11,3 +11,7 @@ models/
 data/
 lora/
 output/
+
+# saved voice samples (private) - never commit
+voices/store/
+usage/
