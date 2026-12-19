@@ -116,6 +116,12 @@ _I18N_TRANSLATIONS = {
         "cfg_info": "Higher → closer to the prompt / reference; lower → more creative variation",
         "dit_steps_label": "LocDiT flow-matching steps",
         "dit_steps_info": "LocDiT flow-matching steps — more steps → maybe better audio quality, but slower",
+        "speed_label": "Speed (post-process)",
+        "speed_info": "1.0 = normal, >1 faster, <1 slower. Pitch stays the same.",
+        "ambience_label": "Room ambience",
+        "ambience_info": "Adds quiet background like a voice spoken in a room (post-process).",
+        "ambience_level_label": "Ambience level (dB below voice)",
+        "ambience_file_label": "Custom ambience audio (optional)",
         "seed_label": "Seed",
         "seed_info": "Seed used for reproducible generation. Updated with the actual successful seed after generation.",
         "random_seed_label": "Random Seed",
@@ -143,6 +149,12 @@ _I18N_TRANSLATIONS = {
         "cfg_info": "数值越高 → 越贴合提示/参考音色；数值越低 → 生成风格更自由",
         "dit_steps_label": "LocDiT 流匹配迭代步数",
         "dit_steps_info": "LocDiT 流匹配生成迭代步数 — 步数越多 → 可能生成更好的音频质量，但速度变慢",
+        "speed_label": "语速（后处理）",
+        "speed_info": "1.0 为正常，>1 更快，<1 更慢，音调不变。",
+        "ambience_label": "房间环境音",
+        "ambience_info": "添加轻微背景声，像在房间里说话（后处理）。",
+        "ambience_level_label": "环境音强度（低于人声 dB）",
+        "ambience_file_label": "自定义环境音（可选）",
         "usage_instructions": _USAGE_INSTRUCTIONS_ZH,
         "examples_footer": _EXAMPLES_FOOTER_ZH,
     },
@@ -222,6 +234,51 @@ _APP_THEME = gr.themes.Soft(
 
 
 # ---------- Model ----------
+
+
+def _synthetic_room_tone(n: int, sr: int, rng: np.random.Generator) -> np.ndarray:
+    """Soft low-passed pink-ish noise with slow level drift, to mimic a quiet room."""
+    white = rng.standard_normal(n).astype(np.float32)
+    spec = np.fft.rfft(white)
+    freqs = np.fft.rfftfreq(n, d=1.0 / sr)
+    shape = 1.0 / np.sqrt(np.maximum(freqs, 20.0))
+    shape[freqs > 4000] *= 0.2
+    shape[freqs < 40] *= 0.3
+    tone = np.fft.irfft(spec * shape, n=n).astype(np.float32)
+    t = np.arange(n, dtype=np.float32) / sr
+    drift = 1.0 + 0.15 * np.sin(2 * np.pi * 0.2 * t + rng.uniform(0, 6.28))
+    return tone * drift
+
+
+def mix_room_ambience(
+    wav: np.ndarray,
+    sr: int,
+    level_db: float = -30.0,
+    ambience_path: Optional[str] = None,
+) -> np.ndarray:
+    """Mix quiet background ambience under the voice. level_db is relative to voice RMS."""
+    wav = np.asarray(wav, dtype=np.float32)
+    n = len(wav)
+    if n == 0:
+        return wav
+    rng = np.random.default_rng()
+    if ambience_path:
+        import librosa
+
+        amb, _ = librosa.load(ambience_path, sr=sr, mono=True)
+        if len(amb) == 0:
+            raise ValueError("Ambience file is empty.")
+        reps = int(np.ceil((n + len(amb)) / len(amb)))
+        amb = np.tile(amb, reps)
+        start = int(rng.integers(0, len(amb) - n + 1))
+        amb = amb[start : start + n]
+    else:
+        amb = _synthetic_room_tone(n, sr, rng)
+    voice_rms = float(np.sqrt(np.mean(wav**2))) + 1e-8
+    amb_rms = float(np.sqrt(np.mean(amb**2))) + 1e-8
+    gain = voice_rms * (10.0 ** (float(level_db) / 20.0)) / amb_rms
+    out = wav + amb.astype(np.float32) * gain
+    return np.clip(out, -1.0, 1.0)
 
 
 class VoxCPMDemo:
@@ -309,6 +366,10 @@ class VoxCPMDemo:
         denoise: bool = True,
         inference_timesteps: int = 10,
         seed: Optional[int] = None,
+        speed: float = 1.0,
+        ambience: bool = False,
+        ambience_db: float = -30.0,
+        ambience_path: Optional[str] = None,
     ) -> Tuple[int, np.ndarray, Optional[int]]:
         current_model = self.get_or_load_voxcpm()
 
@@ -344,6 +405,13 @@ class VoxCPMDemo:
             seed=seed,
         )
         wav = current_model.generate(**generate_kwargs)
+        if speed and abs(float(speed) - 1.0) > 1e-3:
+            import librosa
+
+            wav = librosa.effects.time_stretch(np.asarray(wav, dtype=np.float32), rate=float(speed))
+        sample_rate = current_model.tts_model.sample_rate
+        if ambience:
+            wav = mix_room_ambience(wav, sample_rate, ambience_db, ambience_path or None)
         last_successful_seed = getattr(current_model.tts_model, "last_successful_seed", seed)
         return (current_model.tts_model.sample_rate, wav, last_successful_seed)
 
@@ -378,6 +446,10 @@ def create_demo_interface(demo: VoxCPMDemo):
         denoise: bool,
         dit_steps: int,
         seed_value,
+        speed: float = 1.0,
+        ambience: bool = False,
+        ambience_db: float = -30.0,
+        ambience_path: Optional[str] = None,
     ):
         actual_prompt_text = prompt_text_value.strip() if use_prompt_text else ""
         actual_control = "" if use_prompt_text else control_instruction
@@ -392,6 +464,10 @@ def create_demo_interface(demo: VoxCPMDemo):
             denoise=denoise,
             inference_timesteps=int(dit_steps),
             seed=seed,
+            speed=speed,
+            ambience=ambience,
+            ambience_db=ambience_db,
+            ambience_path=ambience_path,
         )
         return (sr, wav_np), last_successful_seed
 
@@ -490,6 +566,32 @@ def create_demo_interface(demo: VoxCPMDemo):
                         label=I18N("dit_steps_label"),
                         info=I18N("dit_steps_info"),
                     )
+                    speed = gr.Slider(
+                        minimum=0.5,
+                        maximum=2.0,
+                        value=1.0,
+                        step=0.05,
+                        label=I18N("speed_label"),
+                        info=I18N("speed_info"),
+                    )
+                    ambience = gr.Checkbox(
+                        value=False,
+                        label=I18N("ambience_label"),
+                        info=I18N("ambience_info"),
+                        elem_classes=["switch-toggle"],
+                    )
+                    ambience_db = gr.Slider(
+                        minimum=-40,
+                        maximum=-15,
+                        value=-30,
+                        step=1,
+                        label=I18N("ambience_level_label"),
+                    )
+                    ambience_file = gr.Audio(
+                        sources=["upload"],
+                        type="filepath",
+                        label=I18N("ambience_file_label"),
+                    )
                     with gr.Row():
                         seed_value = gr.Number(
                             value=random.randint(0, 2**32 - 1),
@@ -545,6 +647,10 @@ def create_demo_interface(demo: VoxCPMDemo):
                 DoDenoisePromptAudio,
                 dit_steps,
                 seed_value,
+                speed,
+                ambience,
+                ambience_db,
+                ambience_file,
             ],
             outputs=[audio_output, seed_value],
             show_progress=True,
@@ -563,7 +669,7 @@ def run_demo(
 ):
     demo = VoxCPMDemo(model_id=model_id, device=device)
     interface = create_demo_interface(demo)
-    interface.queue(max_size=10, default_concurrency_limit=1).launch(
+    interface.queue(max_size=60, default_concurrency_limit=1).launch(
         server_name=server_name,
         server_port=server_port,
         show_error=show_error,
