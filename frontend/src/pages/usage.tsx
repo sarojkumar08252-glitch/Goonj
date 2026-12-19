@@ -1,0 +1,198 @@
+import { useCallback, useEffect, useState } from "react"
+import { KeyRound, Loader2, RefreshCw } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Switch } from "@/components/ui/switch"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { api } from "@/lib/api"
+
+type KeyRow = {
+  key: string; requests: number; fulfilled: number; rejected_429: number; client_errors_4xx: number
+  server_errors_5xx: number; success_rate: number | null; characters: number; audio_seconds: number
+  latency_avg_s: number | null; latency_p95_s: number | null; last_request: string
+}
+type Usage = { window: string; in_flight_now: number; max_queue: number; keys: KeyRow[] }
+type Point = { time: string; key: string; requests: number; fulfilled: number }
+
+const WINDOWS = [
+  { value: "1h", label: "Last hour" }, { value: "24h", label: "Last 24 hours" },
+  { value: "7d", label: "Last 7 days" }, { value: "all", label: "All time" },
+]
+const n = (v: number) => v.toLocaleString()
+
+function Kpi({ label, value, sub }: { label: string; value: string; sub?: string }) {
+  return (
+    <Card>
+      <CardHeader className="pb-1"><CardDescription>{label}</CardDescription></CardHeader>
+      <CardContent>
+        <div className="text-3xl font-semibold tabular-nums">{value}</div>
+        {sub && <div className="mt-1 text-xs text-muted-foreground">{sub}</div>}
+      </CardContent>
+    </Card>
+  )
+}
+
+export default function UsagePage() {
+  const [adminKey, setAdminKey] = useState(localStorage.getItem("goonj_admin_key") ?? "")
+  const [draft, setDraft] = useState(adminKey)
+  const [win, setWin] = useState("24h")
+  const [auto, setAuto] = useState(true)
+  const [data, setData] = useState<Usage | null>(null)
+  const [points, setPoints] = useState<Point[]>([])
+  const [error, setError] = useState<string | null>(null)
+  const [loading, setLoading] = useState(false)
+
+  const load = useCallback(async () => {
+    if (!adminKey) return
+    setLoading(true)
+    try {
+      const headers = { "x-admin-key": adminKey }
+      const bucket = win === "1h" ? "minute" : win === "24h" ? "hour" : "day"
+      const [u, t] = await Promise.all([
+        api<Usage>(`/admin/usage?window=${win}`, { headers }),
+        api<Point[]>(`/admin/usage/timeline?window=${win}&bucket=${bucket}`, { headers }),
+      ])
+      setData(u); setPoints(t); setError(null)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not load usage")
+      setData(null)
+    } finally {
+      setLoading(false)
+    }
+  }, [adminKey, win])
+
+  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    if (!auto || !adminKey) return
+    const t = setInterval(() => void load(), 10000)
+    return () => clearInterval(t)
+  }, [auto, adminKey, load])
+
+  function saveKey() {
+    localStorage.setItem("goonj_admin_key", draft.trim())
+    setAdminKey(draft.trim())
+  }
+
+  if (!adminKey || error) {
+    return (
+      <Card className="mx-auto max-w-md">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2"><KeyRound className="size-5" /> Admin key</CardTitle>
+          <CardDescription>
+            Usage data is protected. Enter the server's admin key (GOONJ_ADMIN_KEY). It is kept in this browser only.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <Input type="password" className="h-11 rounded-full" placeholder="adm_…" value={draft} onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && saveKey()} />
+          {error && <p className="text-sm text-red-600">{error}</p>}
+          <Button className="h-11 w-full rounded-full" onClick={saveKey}>Unlock usage</Button>
+        </CardContent>
+      </Card>
+    )
+  }
+
+  const rows = data?.keys ?? []
+  const total = rows.reduce((s, r) => s + r.requests, 0)
+  const ok = rows.reduce((s, r) => s + r.fulfilled, 0)
+  const audio = rows.reduce((s, r) => s + r.audio_seconds, 0)
+  const chars = rows.reduce((s, r) => s + r.characters, 0)
+
+  // timeline: sum per time bucket
+  const buckets = new Map<string, { req: number; ok: number }>()
+  for (const p of points) {
+    const b = buckets.get(p.time) ?? { req: 0, ok: 0 }
+    b.req += p.requests; b.ok += p.fulfilled
+    buckets.set(p.time, b)
+  }
+  const series = [...buckets.entries()]
+  const peak = Math.max(1, ...series.map(([, v]) => v.req))
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center gap-3">
+        <Select items={WINDOWS} value={win} onValueChange={(v) => setWin(v as string)}>
+          <SelectTrigger className="h-10 w-48 rounded-full px-4"><SelectValue /></SelectTrigger>
+          <SelectContent>{WINDOWS.map((w) => <SelectItem key={w.value} value={w.value}>{w.label}</SelectItem>)}</SelectContent>
+        </Select>
+        <Button variant="outline" className="rounded-full" onClick={() => void load()}>
+          {loading ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />} Refresh
+        </Button>
+        <div className="flex items-center gap-2 text-sm">Auto-refresh <Switch checked={auto} onCheckedChange={setAuto} /></div>
+        <Button variant="ghost" className="ml-auto rounded-full text-muted-foreground" onClick={() => { localStorage.removeItem("goonj_admin_key"); setAdminKey(""); setDraft("") }}>
+          Lock
+        </Button>
+      </div>
+
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <Kpi label="Requests" value={n(total)} sub={`${data?.in_flight_now ?? 0} in flight now · queue ${data?.max_queue ?? "-"}`} />
+        <Kpi label="Fulfilled" value={n(ok)} sub={total ? `${((ok / total) * 100).toFixed(1)}% success` : "—"} />
+        <Kpi label="Audio generated" value={`${(audio / 60).toFixed(1)} min`} sub={`${n(Math.round(audio))} seconds`} />
+        <Kpi label="Characters" value={n(chars)} />
+      </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Requests over time</CardTitle>
+          <CardDescription>Dark = fulfilled, light = all requests.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {series.length === 0 ? (
+            <div className="py-10 text-center text-sm text-muted-foreground">No requests in this window.</div>
+          ) : (
+            <div className="flex h-40 items-end justify-start gap-1.5">
+              {series.map(([t, v]) => (
+                <div key={t} className="group relative flex h-full max-w-14 min-w-2 flex-1 flex-col justify-end" title={`${t}: ${v.ok}/${v.req} fulfilled`}>
+                  <div className="w-full rounded-t bg-black/15" style={{ height: `${(v.req / peak) * 100}%` }}>
+                    <div className="w-full rounded-t bg-black" style={{ height: `${v.req ? (v.ok / v.req) * 100 : 0}%` }} />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>By API key</CardTitle>
+          <CardDescription>“Rejected” = queue full (429). Latency includes time spent waiting in the queue.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Key</TableHead><TableHead className="text-right">Requests</TableHead><TableHead className="text-right">Fulfilled</TableHead>
+                <TableHead className="text-right">Rejected</TableHead><TableHead className="text-right">4xx</TableHead><TableHead className="text-right">5xx</TableHead>
+                <TableHead className="text-right">Success</TableHead><TableHead className="text-right">Audio</TableHead>
+                <TableHead className="text-right">Avg</TableHead><TableHead className="text-right">p95</TableHead><TableHead className="text-right">Last</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map((r) => (
+                <TableRow key={r.key}>
+                  <TableCell className="font-medium">{r.key}</TableCell>
+                  <TableCell className="text-right tabular-nums">{n(r.requests)}</TableCell>
+                  <TableCell className="text-right tabular-nums text-emerald-700">{n(r.fulfilled)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{n(r.rejected_429)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{n(r.client_errors_4xx)}</TableCell>
+                  <TableCell className={`text-right tabular-nums ${r.server_errors_5xx ? "font-semibold text-red-600" : ""}`}>{n(r.server_errors_5xx)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{r.success_rate ?? "—"}{r.success_rate !== null && "%"}</TableCell>
+                  <TableCell className="text-right tabular-nums">{r.audio_seconds}s</TableCell>
+                  <TableCell className="text-right tabular-nums">{r.latency_avg_s ?? "—"}</TableCell>
+                  <TableCell className="text-right tabular-nums">{r.latency_p95_s ?? "—"}</TableCell>
+                  <TableCell className="text-right text-xs text-muted-foreground">{r.last_request}</TableCell>
+                </TableRow>
+              ))}
+              {rows.length === 0 && (
+                <TableRow><TableCell colSpan={11} className="py-10 text-center text-muted-foreground">No requests in this window.</TableCell></TableRow>
+              )}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
+    </div>
+  )
+}

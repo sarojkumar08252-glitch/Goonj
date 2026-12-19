@@ -160,13 +160,37 @@ def encode_audio(wav: np.ndarray, sr: int, output_format: str) -> tuple[bytes, s
     return proc.stdout, _MIME[kind]
 
 
-def synth(voice: dict, text: str, speed: float, seed: Optional[int]) -> tuple[np.ndarray, int]:
-    """Runs on the single GPU thread."""
+def _synthetic_room_tone(n: int, sr: int, rng: np.random.Generator) -> np.ndarray:
+    """Soft low-passed pink-ish noise with slow level drift, to mimic a quiet room."""
+    white = rng.standard_normal(n).astype(np.float32)
+    spec = np.fft.rfft(white)
+    freqs = np.fft.rfftfreq(n, d=1.0 / sr)
+    shape = 1.0 / np.sqrt(np.maximum(freqs, 20.0))
+    shape[freqs > 4000] *= 0.2
+    shape[freqs < 40] *= 0.3
+    tone = np.fft.irfft(spec * shape, n=n).astype(np.float32)
+    t = np.arange(n, dtype=np.float32) / sr
+    return tone * (1.0 + 0.15 * np.sin(2 * np.pi * 0.2 * t + rng.uniform(0, 6.28)))
+
+
+def mix_room_ambience(wav: np.ndarray, sr: int, level_db: float = -30.0) -> np.ndarray:
+    """Quiet room tone under the voice; level_db is relative to the voice RMS."""
+    wav = np.asarray(wav, dtype=np.float32)
+    if len(wav) == 0:
+        return wav
+    amb = _synthetic_room_tone(len(wav), sr, np.random.default_rng())
+    gain = (float(np.sqrt(np.mean(wav**2))) + 1e-8) * (10.0 ** (float(level_db) / 20.0)) / (float(np.sqrt(np.mean(amb**2))) + 1e-8)
+    return np.clip(wav + amb * gain, -1.0, 1.0)
+
+
+def synth(voice: dict, text: str, speed: float, seed: Optional[int], opts: Optional[dict] = None) -> tuple[np.ndarray, int]:
+    """Runs on the single GPU thread. `opts` = per-request overrides (control, ambience, cfg, steps)."""
+    opts = opts or {}
     model = _state["model"]
     kwargs = dict(
         text=text,
-        cfg_value=float(voice.get("cfg_value", 2.0)),
-        inference_timesteps=int(voice.get("inference_timesteps", 10)),
+        cfg_value=float(opts.get("cfg_value") or voice.get("cfg_value", 2.0)),
+        inference_timesteps=int(opts.get("inference_timesteps") or voice.get("inference_timesteps", 10)),
         normalize=bool(voice.get("normalize", False)),
         denoise=False,
         seed=seed if seed is not None else voice.get("seed", 42),
@@ -177,7 +201,7 @@ def synth(voice: dict, text: str, speed: float, seed: Optional[int]) -> tuple[np
         if voice.get("prompt_text"):
             kwargs["prompt_wav_path"] = ref
             kwargs["prompt_text"] = voice["prompt_text"]
-    control = (voice.get("control") or "").strip()
+    control = (opts.get("control") or voice.get("control") or "").strip()
     if control and not voice.get("prompt_text"):
         control = re.sub(r"[()（）]", "", control)
         kwargs["text"] = f"({control}){text}"
@@ -187,6 +211,8 @@ def synth(voice: dict, text: str, speed: float, seed: Optional[int]) -> tuple[np
         import librosa
 
         wav = librosa.effects.time_stretch(wav, rate=float(speed))
+    if opts.get("ambience"):
+        wav = mix_room_ambience(wav, sr, float(opts.get("ambience_db", -30.0)))
     return np.clip(wav, -1.0, 1.0), sr
 
 
@@ -229,6 +255,12 @@ class VoiceSettings(BaseModel):
     style: Optional[float] = None
     use_speaker_boost: Optional[bool] = None
     speed: Optional[float] = Field(default=1.0, ge=0.5, le=2.0)
+    # Goonj extensions (optional; ElevenLabs clients simply never send them)
+    control: Optional[str] = Field(default=None, max_length=300)       # style instruction for this request
+    ambience: Optional[bool] = False                                   # quiet room tone under the voice
+    ambience_db: Optional[float] = Field(default=-30.0, ge=-45, le=-10)
+    cfg_value: Optional[float] = Field(default=None, ge=1.0, le=3.0)
+    inference_timesteps: Optional[int] = Field(default=None, ge=1, le=50)
 
 
 class TTSRequest(BaseModel):
@@ -258,7 +290,15 @@ async def _run_tts(voice_id: str, body: TTSRequest, output_format: str) -> tuple
     t0 = time.time()
     try:
         loop = asyncio.get_running_loop()
-        wav, sr = await loop.run_in_executor(_gpu_pool, synth, voice, text, float(speed), body.seed)
+        vs = body.voice_settings
+        opts = (
+            {
+                "control": vs.control, "ambience": vs.ambience, "ambience_db": vs.ambience_db,
+                "cfg_value": vs.cfg_value, "inference_timesteps": vs.inference_timesteps,
+            }
+            if vs else {}
+        )
+        wav, sr = await loop.run_in_executor(_gpu_pool, synth, voice, text, float(speed), body.seed, opts)
         audio, mime = await asyncio.to_thread(encode_audio, wav, sr, output_format)
     except HTTPException:
         raise
@@ -488,7 +528,7 @@ async def admin_dashboard():
 @app.post("/v1/voices/add")
 async def add_voice(
     name: str = Form(...),
-    files: List[UploadFile] = File(...),
+    files: Optional[List[UploadFile]] = File(None),  # omit for a "design" voice (description only)
     description: Optional[str] = Form(None),
     labels: Optional[str] = Form(None),
     prompt_text: Optional[str] = Form(None),  # extension: exact transcript of the sample -> best cloning
@@ -500,14 +540,17 @@ async def add_voice(
     check_key(xi_api_key, authorization)
     if not name.strip():
         raise _err(422, "invalid_name", "name must not be empty.")
+    files = [f for f in (files or []) if f.filename]
+    if not files and not (control or "").strip():
+        raise _err(422, "missing_input", "Upload audio file(s) to clone a voice, or give a 'control' description to design one.")
     parts = []
     for f in files:
         data = await f.read()
         if len(data) > MAX_UPLOAD_BYTES:
             raise _err(422, "file_too_large", f"Each file must be under {MAX_UPLOAD_BYTES // 1024 // 1024} MB.")
         parts.append(await asyncio.to_thread(decode_to_mono, data))
-    wav = np.concatenate(parts)[: 48000 * MAX_REF_SECONDS]
-    if len(wav) < 48000 * 2:
+    wav = np.concatenate(parts)[: 48000 * MAX_REF_SECONDS] if parts else np.zeros(0, dtype=np.float32)
+    if parts and len(wav) < 48000 * 2:
         raise _err(422, "audio_too_short", "Provide at least ~3 seconds of clean speech.")
     try:
         lab = json.loads(labels) if labels else {}
@@ -517,15 +560,16 @@ async def add_voice(
     vdir = STORE_DIR / vid
     vdir.mkdir(parents=True, exist_ok=True)
     ref = vdir / "reference.wav"
-    import soundfile as sf
+    if parts:
+        import soundfile as sf
 
-    sf.write(str(ref), wav, 48000, subtype="PCM_16")
+        sf.write(str(ref), wav, 48000, subtype="PCM_16")
     entry = {
         "name": name.strip(),
         "description": description,
         "labels": lab,
-        "reference_wav": str(ref),
-        "prompt_text": (prompt_text or "").strip(),
+        "reference_wav": str(ref) if parts else None,
+        "prompt_text": (prompt_text or "").strip() if parts else "",
         "control": (control or "").strip(),
         "seed": seed if seed is not None else 42,
         "cfg_value": 2.0,
@@ -535,7 +579,7 @@ async def add_voice(
     with _voices_lock:
         _state["voices"][vid] = entry
         save_voices()
-    log.info("saved voice %s (%s), %.1fs reference", vid, entry["name"], len(wav) / 48000)
+    log.info("saved %s voice %s (%s), %.1fs reference", "clone" if parts else "design", vid, entry["name"], len(wav) / 48000)
     return {"voice_id": vid, "requires_verification": False}
 
 
@@ -560,6 +604,10 @@ def _voice_json(vid: str, v: dict) -> dict:
         "category": "cloned" if v.get("created") else "premade",
         "description": v.get("description"),
         "labels": v.get("labels", {}),
+        "type": "clone" if v.get("reference_wav") else "design",
+        "control": v.get("control") or "",
+        "has_transcript": bool(v.get("prompt_text")),
+        "seed": v.get("seed"),
     }
 
 
