@@ -30,7 +30,6 @@ dependencies = [
     "torchcodec",
     "transformers>=4.36.2",
     "einops",
-    "gradio>=6,<7",
     "inflect",
     "addict",
     "wetext",

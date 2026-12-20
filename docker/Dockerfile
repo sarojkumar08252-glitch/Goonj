@@ -41,12 +41,10 @@ COPY . /app/
 RUN mkdir -p /app/lora /app/models /app/output /app/data
 VOLUME ["/app/models", "/app/lora", "/app/output", "/app/data"]
 
-EXPOSE 7860
+EXPOSE 8809
 
 # Environment variables for configuration
-ENV GRADIO_SERVER_PORT=7860
-ENV GRADIO_ROOT_PATH=""
 ENV HF_HOME=/app/models
 
-# Default: launch training WebUI
-CMD ["python", "lora_ft_webui.py"]
+# Default: launch the ElevenLabs-compatible API server
+CMD ["python", "eleven_server.py"]
