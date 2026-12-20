@@ -1,11 +1,12 @@
 export type Voice = {
   voice_id: string
   name: string
-  type: "design" | "clone"
+  type: "design" | "clone" | "finetuned"
   control: string
   has_transcript: boolean
   category: string
   description?: string | null
+  lora?: string | null
 }
 
 // Public address other apps should call (the UI itself reaches the API through its own /v1 proxy).

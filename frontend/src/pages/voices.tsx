@@ -54,7 +54,7 @@ export default function Voices() {
                 <CardTitle className="truncate">{v.name}</CardTitle>
                 <Badge variant="secondary" className="shrink-0 gap-1">
                   {v.type === "clone" ? <Mic className="size-3" /> : <Wand2 className="size-3" />}
-                  {v.type === "clone" ? "Cloned" : "Designed"}
+                  {v.type === "clone" ? "Cloned" : v.type === "finetuned" ? "Fine-tuned" : "Designed"}
                 </Badge>
               </div>
             </CardHeader>

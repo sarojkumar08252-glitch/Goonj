@@ -79,6 +79,10 @@ _state: Dict[str, Any] = {"model": None, "voices": {}, "pending": 0}
 STORE_DIR = VOICES_FILE.parent / "store"  # one folder per saved voice: store/<voice_id>/reference.wav
 _voices_lock = threading.Lock()
 MAX_REF_SECONDS = 30
+LORA_DIR = Path(os.environ.get("GOONJ_LORA_DIR", ROOT / "lora"))  # lora/runs/<run>/{data,checkpoints,train.log}
+# One fixed LoRA shape for training AND serving, so any adapter can be hot-swapped onto the loaded model.
+LORA_CFG = {"enable_lm": True, "enable_dit": True, "enable_proj": False, "r": 32, "alpha": 32, "dropout": 0.0}
+_RUN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
 
@@ -188,6 +192,7 @@ def synth(voice: dict, text: str, speed: float, seed: Optional[int], opts: Optio
     """Runs on the single GPU thread. `opts` = per-request overrides (control, ambience, cfg, steps)."""
     opts = opts or {}
     model = _state["model"]
+    _apply_lora(model, opts.get("lora") or voice.get("lora"))
     kwargs = dict(
         text=text,
         cfg_value=float(opts.get("cfg_value") or voice.get("cfg_value", 2.0)),
@@ -304,18 +309,133 @@ def synth_script(voice: dict, text: str, speed: float, seed: Optional[int], opts
     return np.clip(out, -1.0, 1.0), sr
 
 
+# ----------------------------------------------------------------- LoRA (per-voice adapters)
+def adapter_path(adapter_id: str) -> Optional[Path]:
+    """adapter id = '<run>/<checkpoint>' (e.g. 'rahul/latest'); returns its folder if it holds weights."""
+    try:
+        run, ck = adapter_id.split("/", 1)
+    except ValueError:
+        return None
+    if not _RUN_RE.match(run) or not re.match(r"^[A-Za-z0-9_.-]+$", ck):
+        return None
+    d = LORA_DIR / "runs" / run / "checkpoints" / ck
+    return d if (d / "lora_weights.safetensors").exists() or (d / "lora_weights.ckpt").exists() else None
+
+
+def _apply_lora(model, adapter_id: Optional[str]) -> None:
+    """Runs on the GPU thread. No adapter -> LoRA layers off, i.e. the untouched base model."""
+    if not adapter_id:
+        if _state.get("lora_active") is not None or not _state.get("lora_off"):
+            model.set_lora_enabled(False)
+            _state["lora_active"], _state["lora_off"] = None, True
+        return
+    path = adapter_path(adapter_id)
+    if path is None:
+        raise ValueError(f"LoRA adapter '{adapter_id}' not found.")
+    if _state.get("lora_active") != adapter_id:
+        model.load_lora(str(path))
+        _state["lora_active"] = adapter_id
+        log.info("LoRA adapter active: %s", adapter_id)
+    if _state.get("lora_off"):
+        model.set_lora_enabled(True)
+        _state["lora_off"] = False
+
+
+def list_adapters() -> list[dict]:
+    out = []
+    runs = LORA_DIR / "runs"
+    if runs.is_dir():
+        for rd in sorted(runs.iterdir()):
+            ck = rd / "checkpoints"
+            if not ck.is_dir():
+                continue
+            for c in sorted(ck.iterdir()):
+                if c.is_dir() and adapter_path(f"{rd.name}/{c.name}"):
+                    out.append({"id": f"{rd.name}/{c.name}", "run": rd.name, "checkpoint": c.name, "mtime": int(c.stat().st_mtime)})
+    return out
+
+
+def _load_model():
+    """Blocking. Loads the base model with LoRA layers present (but switched off until a voice asks for one)."""
+    import voxcpm
+    from voxcpm.model.utils import resolve_runtime_device
+    from voxcpm.model.voxcpm2 import LoRAConfig
+
+    device = resolve_runtime_device(DEVICE, "cuda")
+    log.info("Loading %s on %s ...", MODEL_ID, device)
+    _state["model"] = voxcpm.VoxCPM.from_pretrained(
+        MODEL_ID, optimize=device.startswith("cuda"), device=device, lora_config=LoRAConfig(**LORA_CFG)
+    )
+    _state["model"].set_lora_enabled(False)
+    _state["lora_active"], _state["lora_off"] = None, True
+
+
+def _unload_model() -> None:
+    import gc
+
+    import torch
+
+    _state["model"] = None
+    _state["lora_active"] = None
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+# ----------------------------------------------------------------- training job
+# Training needs most of the GPU, so the serving model is unloaded first and reloaded afterwards.
+# While a job runs, TTS requests get 503 (training_in_progress).
+_train: Dict[str, Any] = {"status": "idle"}  # idle | preparing | running | finishing | done | failed | stopped
+_train_lock = threading.Lock()
+_LOG_STEP_RE = re.compile(r"step[^0-9]{0,6}(\d+)", re.I)
+
+
+def _train_busy() -> bool:
+    return _train.get("status") in ("preparing", "running", "finishing")
+
+
+def _train_thread(run: str, cfg_path: Path, log_path: Path, iters: int) -> None:
+    loop = _state["loop"]
+    try:
+        # wait for in-flight generations, then free the GPU on the GPU thread (so nothing overlaps)
+        _gpu_pool.submit(_unload_model).result(timeout=300)
+        _train.update(status="running", started=time.time())
+        with open(log_path, "w", encoding="utf-8") as lf:
+            proc = subprocess.Popen(
+                [sys.executable, str(ROOT / "scripts" / "train_voxcpm_finetune.py"), "--config_path", str(cfg_path)],
+                cwd=str(ROOT), stdout=lf, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+            )
+            _train["proc"] = proc
+            code = proc.wait()
+        _train["exit_code"] = code
+        if _train.get("stop_requested"):
+            _train["status"] = "stopped"
+        else:
+            _train["status"] = "done" if code == 0 else "failed"
+    except Exception as e:  # noqa: BLE001
+        log.exception("training thread failed")
+        _train.update(status="failed", error=str(e)[:300])
+    finally:
+        _train["ended"] = time.time()
+        _train["finishing_reload"] = True
+        try:
+            _gpu_pool.submit(_load_model).result()
+        except Exception:  # noqa: BLE001
+            log.exception("model reload after training failed")
+            _train["error"] = "Model reload failed - restart the server."
+        _train["finishing_reload"] = False
+        _train.pop("proc", None)
+        log.info("training %s finished: %s", run, _train.get("status"))
+
+
 # ----------------------------------------------------------------- app
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     if not API_KEYS:
         raise SystemExit("Set GOONJ_API_KEYS (comma separated) before starting, e.g. GOONJ_API_KEYS=my-secret-key")
     _state["voices"] = load_voices()
-    import voxcpm
-    from voxcpm.model.utils import resolve_runtime_device
-
-    device = resolve_runtime_device(DEVICE, "cuda")
-    log.info("Loading %s on %s ...", MODEL_ID, device)
-    _state["model"] = voxcpm.VoxCPM.from_pretrained(MODEL_ID, optimize=device.startswith("cuda"), device=device)
+    _state["loop"] = asyncio.get_running_loop()
+    await asyncio.get_running_loop().run_in_executor(_gpu_pool, _load_model)
     first = next(iter(_state["voices"].values()))
     t = time.time()
     await asyncio.get_running_loop().run_in_executor(_gpu_pool, synth, first, "Namaste.", 1.0, 1)
@@ -357,6 +477,7 @@ class TTSRequest(BaseModel):
     language_code: Optional[str] = None
     voice_settings: Optional[VoiceSettings] = None
     seed: Optional[int] = Field(default=None, ge=0, le=4294967295)
+    lora: Optional[str] = None  # extension: LoRA adapter id ('run/checkpoint'); default = the voice's own
 
 
 async def _run_tts(voice_id: str, body: TTSRequest, output_format: str) -> tuple[bytes, str, str]:
@@ -380,6 +501,10 @@ async def _run_tts_voice(voice: dict, voice_id: str, body: TTSRequest, output_fo
             raise _err(422, "empty_script", "The script has nothing to say.")
         if parts > MAX_SEGMENTS:
             raise _err(422, "script_too_long", f"Script has {parts} spoken parts; the limit is {MAX_SEGMENTS}. Split it into several requests.")
+    if _train_busy() or _state["model"] is None:
+        raise _err(503, "training_in_progress", "The model is being fine-tuned right now; try again when training finishes.")
+    if (body.lora or voice.get("lora")) and not adapter_path(body.lora or voice["lora"]):
+        raise _err(422, "lora_not_found", "That LoRA adapter does not exist.")
     if _state["pending"] >= MAX_QUEUE:
         raise _err(429, "too_many_concurrent_requests", "Server queue is full, retry shortly.")
     speed = (body.voice_settings.speed if body.voice_settings and body.voice_settings.speed else 1.0)
@@ -393,8 +518,9 @@ async def _run_tts_voice(voice: dict, voice_id: str, body: TTSRequest, output_fo
             {
                 "control": vs.control, "ambience": vs.ambience, "ambience_db": vs.ambience_db,
                 "cfg_value": vs.cfg_value, "inference_timesteps": vs.inference_timesteps,
+                "lora": body.lora,
             }
-            if vs else {}
+            if vs else {"lora": body.lora}
         )
         wav, sr = await loop.run_in_executor(_gpu_pool, synth_script, voice, text, float(speed), body.seed, opts)
         audio, mime = await asyncio.to_thread(encode_audio, wav, sr, output_format)
@@ -649,6 +775,7 @@ async def preview_voice(
     speed: float = Form(1.0),
     ambience: bool = Form(False),
     ambience_db: float = Form(-30.0),
+    lora: Optional[str] = Form(None),
     output_format: str = Query("mp3_44100_128"),
     xi_api_key: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
@@ -656,11 +783,11 @@ async def preview_voice(
     """Try a voice WITHOUT saving it: the recording lives in a temp folder for this request only."""
     check_key(xi_api_key, authorization)
     files = [f for f in (files or []) if f.filename]
-    if not files and not (control or "").strip():
+    if not files and not (control or "").strip() and not lora:
         raise _err(422, "missing_input", "Upload audio file(s) to clone a voice, or give a 'control' description to design one.")
     wav = await _read_reference(files)
     body = TTSRequest(
-        text=text, seed=seed if seed is not None else 42,
+        text=text, seed=seed if seed is not None else 42, lora=(lora or None),
         voice_settings=VoiceSettings(speed=speed, ambience=ambience, ambience_db=ambience_db),
     )
     with tempfile.TemporaryDirectory(prefix="goonj_preview_") as tmp:  # deleted even on errors
@@ -684,14 +811,17 @@ async def add_voice(
     prompt_text: Optional[str] = Form(None),  # extension: exact transcript of the sample -> best cloning
     control: Optional[str] = Form(None),      # extension: default style instruction
     seed: Optional[int] = Form(None),
+    lora: Optional[str] = Form(None),         # extension: fine-tuned adapter id ('run/checkpoint')
     xi_api_key: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
 ):
     check_key(xi_api_key, authorization)
+    if lora and not adapter_path(lora):
+        raise _err(422, "lora_not_found", "That LoRA adapter does not exist.")
     if not name.strip():
         raise _err(422, "invalid_name", "name must not be empty.")
     files = [f for f in (files or []) if f.filename]
-    if not files and not (control or "").strip():
+    if not files and not (control or "").strip() and not lora:
         raise _err(422, "missing_input", "Upload audio file(s) to clone a voice, or give a 'control' description to design one.")
     wav = await _read_reference(files)
     parts = [wav] if len(wav) else []
@@ -715,6 +845,7 @@ async def add_voice(
         "prompt_text": (prompt_text or "").strip() if parts else "",
         "control": (control or "").strip(),
         "seed": seed if seed is not None else 42,
+        "lora": lora or None,
         "cfg_value": 2.0,
         "inference_timesteps": 10,
         "created": int(time.time()),
@@ -747,10 +878,11 @@ def _voice_json(vid: str, v: dict) -> dict:
         "category": "cloned" if v.get("created") else "premade",
         "description": v.get("description"),
         "labels": v.get("labels", {}),
-        "type": "clone" if v.get("reference_wav") else "design",
+        "type": "clone" if v.get("reference_wav") else ("finetuned" if v.get("lora") else "design"),
         "control": v.get("control") or "",
         "has_transcript": bool(v.get("prompt_text")),
         "seed": v.get("seed"),
+        "lora": v.get("lora"),
     }
 
 
@@ -775,9 +907,165 @@ async def list_models(xi_api_key: Optional[str] = Header(None), authorization: O
     return [{"model_id": "goonj_voxcpm2", "name": "Goonj VoxCPM2", "can_do_text_to_speech": True}]
 
 
+# ----------------------------------------------------------------- training admin API (x-admin-key)
+def _train_public() -> dict:
+    d = {k: v for k, v in _train.items() if k not in ("proc", "stop_requested")}
+    d["busy"] = _train_busy()
+    d["reloading"] = bool(_train.get("finishing_reload"))
+    d["model_loaded"] = _state["model"] is not None
+    lp = d.get("log_path")
+    tail, last_step = [], None
+    if lp and Path(lp).exists():
+        try:
+            lines = Path(lp).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        tail = [ln[-400:] for ln in lines[-60:]]
+        for ln in reversed(lines[-400:]):
+            m = _LOG_STEP_RE.search(ln)
+            if m:
+                last_step = int(m.group(1))
+                break
+    d["log_tail"], d["last_step"] = tail, last_step
+    if d.get("started"):
+        d["elapsed_s"] = int((d.get("ended") or time.time()) - d["started"])
+    d.pop("log_path", None)
+    return d
+
+
+@app.get("/admin/train/status")
+async def train_status(x_admin_key: Optional[str] = Header(None)):
+    check_admin(x_admin_key)
+    return {**_train_public(), "adapters": list_adapters()}
+
+
+@app.post("/admin/train/start")
+async def train_start(
+    name: str = Form(...),
+    files: List[UploadFile] = File(...),
+    transcripts: str = Form(...),          # JSON array, one exact transcript per file (same order)
+    iters: int = Form(500),
+    learning_rate: float = Form(1e-4),
+    x_admin_key: Optional[str] = Header(None),
+):
+    check_admin(x_admin_key)
+    name = name.strip().lower()
+    if not _RUN_RE.match(name):
+        raise _err(422, "invalid_name", "Run name: a-z, 0-9, - or _ (max 40 chars).")
+    if not 20 <= iters <= 5000:
+        raise _err(422, "invalid_iters", "iters must be between 20 and 5000.")
+    if not 1e-6 <= learning_rate <= 1e-3:
+        raise _err(422, "invalid_lr", "learning_rate must be between 1e-6 and 1e-3.")
+    try:
+        texts = [str(t).strip() for t in json.loads(transcripts)]
+    except Exception:
+        raise _err(422, "invalid_transcripts", "transcripts must be a JSON array of strings.")
+    files = [f for f in files if f.filename]
+    if len(files) < 3:
+        raise _err(422, "too_few_clips", "Upload at least 3 clips (10+ clips of 3-15 s each works much better).")
+    if len(files) != len(texts) or not all(texts):
+        raise _err(422, "transcript_mismatch", "Every clip needs exactly one non-empty transcript.")
+    run_dir = LORA_DIR / "runs" / name
+    with _train_lock:
+        if _train_busy():
+            raise _err(409, "training_busy", "A training job is already running.")
+        if run_dir.exists():
+            raise _err(409, "run_exists", f"Run '{name}' already exists - pick another name.")
+        _train.clear()
+        _train.update(status="preparing", run=name, iters=iters, queued=time.time())
+    try:
+        import soundfile as sf
+
+        data_dir = run_dir / "data"
+        data_dir.mkdir(parents=True)
+        rows, total = [], 0.0
+        for i, (f, t) in enumerate(zip(files, texts)):
+            data = await f.read()
+            if len(data) > MAX_UPLOAD_BYTES:
+                raise _err(422, "file_too_large", f"{f.filename}: over {MAX_UPLOAD_BYTES // 1024 // 1024} MB.")
+            wav = await asyncio.to_thread(decode_to_mono, data)
+            dur = len(wav) / 48000
+            if not 1.0 <= dur <= 40.0:
+                raise _err(422, "bad_clip_length", f"{f.filename}: {dur:.1f}s - use clips of 1-40 s (3-15 s is ideal).")
+            wp = data_dir / f"{i:04d}.wav"
+            sf.write(str(wp), wav, 48000, subtype="PCM_16")
+            rows.append({"audio": str(wp), "text": t, "duration": round(dur, 3)})
+            total += dur
+        manifest = run_dir / "train.jsonl"
+        manifest.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+        from voxcpm import resolve_model_path
+
+        base = await asyncio.to_thread(resolve_model_path, MODEL_ID)
+        cfg = {
+            "pretrained_path": base, "train_manifest": str(manifest), "val_manifest": None,
+            "sample_rate": 16000, "out_sample_rate": 48000,
+            "batch_size": 2, "grad_accum_steps": 4, "num_workers": 2, "preprocessing_num_workers": 2,
+            "num_iters": iters, "max_steps": iters, "log_interval": 5,
+            "valid_interval": iters, "save_interval": max(50, min(500, iters // 2)),
+            "learning_rate": learning_rate, "weight_decay": 0.01, "warmup_steps": max(5, min(100, iters // 10)),
+            "max_batch_tokens": 8192, "max_grad_norm": 1.0,
+            "save_path": str(run_dir / "checkpoints"), "tensorboard": str(run_dir / "tb"),
+            "lambdas": {"loss/diff": 1.0, "loss/stop": 1.0},
+            "lora": LORA_CFG,
+        }
+        cfg_path = run_dir / "config.yaml"
+        cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")  # JSON is valid YAML
+        (run_dir / "meta.json").write_text(json.dumps({"clips": len(rows), "audio_seconds": round(total, 1), "iters": iters, "lr": learning_rate, "created": int(time.time())}), encoding="utf-8")
+    except Exception:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        _train.clear()
+        _train["status"] = "idle"
+        raise
+    log_path = run_dir / "train.log"
+    _train.update(clips=len(rows), audio_seconds=round(total, 1), log_path=str(log_path), started=None, ended=None)
+    threading.Thread(target=_train_thread, args=(name, cfg_path, log_path, iters), daemon=True).start()
+    log.info("training '%s' started: %d clips, %.0fs audio, %d iters", name, len(rows), total, iters)
+    return {"status": "started", "run": name, "clips": len(rows), "audio_seconds": round(total, 1)}
+
+
+@app.post("/admin/train/stop")
+async def train_stop(x_admin_key: Optional[str] = Header(None)):
+    check_admin(x_admin_key)
+    proc = _train.get("proc")
+    if not _train_busy():
+        raise _err(409, "not_training", "No training job is running.")
+    _train["stop_requested"] = True
+    if proc is not None and proc.poll() is None:
+        import signal
+
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)  # script saves a checkpoint on SIGTERM
+    return {"status": "stopping"}
+
+
+@app.delete("/admin/train/runs/{run}")
+async def train_delete_run(run: str, x_admin_key: Optional[str] = Header(None)):
+    check_admin(x_admin_key)
+    if not _RUN_RE.match(run):
+        raise _err(422, "invalid_name", "Bad run name.")
+    if _train_busy() and _train.get("run") == run:
+        raise _err(409, "training_busy", "Stop the job first.")
+    used = [v.get("name", k) for k, v in _state["voices"].items() if (v.get("lora") or "").startswith(run + "/")]
+    if used:
+        raise _err(409, "adapter_in_use", f"Voices still use this adapter: {', '.join(used)}")
+    rd = LORA_DIR / "runs" / run
+    if not rd.exists():
+        raise _err(404, "run_not_found", "No such run.")
+    shutil.rmtree(rd, ignore_errors=True)
+    if _train.get("run") == run:
+        _train.clear()
+        _train["status"] = "idle"
+    return {"status": "ok"}
+
+
+@app.get("/v1/loras")
+async def loras(xi_api_key: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
+    check_key(xi_api_key, authorization)
+    return {"loras": list_adapters()}
+
+
 @app.get("/health")
 async def health():
-    return {"status": "ok", "model_loaded": _state["model"] is not None, "pending": _state["pending"], "max_queue": MAX_QUEUE}
+    return {"status": "ok", "model_loaded": _state["model"] is not None, "pending": _state["pending"], "max_queue": MAX_QUEUE, "training": _train_busy()}
 
 
 if __name__ == "__main__":

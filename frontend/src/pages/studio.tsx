@@ -122,7 +122,7 @@ export default function Studio() {
               <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <Badge variant="secondary" className="gap-1">
                   {voice.type === "clone" ? <Mic className="size-3" /> : <Wand2 className="size-3" />}
-                  {voice.type === "clone" ? "Cloned" : "Designed"}
+                  {voice.type === "clone" ? "Cloned" : voice.type === "finetuned" ? "Fine-tuned" : "Designed"}
                 </Badge>
                 {voice.control && <span className="truncate">“{voice.control}”</span>}
                 <Link to="/voices" className="ml-auto underline-offset-4 hover:underline">Manage voices</Link>

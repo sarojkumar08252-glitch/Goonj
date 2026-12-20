@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { toast } from "sonner"
-import { Headphones, Loader2, Mic, Sparkles, Wand2 } from "lucide-react"
+import { GraduationCap, Headphones, Loader2, Mic, Sparkles, Wand2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -14,7 +14,9 @@ export function CreateVoiceDialog({
   open, onOpenChange, onCreated,
 }: { open: boolean; onOpenChange: (o: boolean) => void; onCreated?: (voiceId: string) => void }) {
   const { refresh } = useVoices()
-  const [mode, setMode] = useState<"design" | "clone">("design")
+  const [mode, setMode] = useState<"design" | "clone" | "lora">("design")
+  const [adapters, setAdapters] = useState<{ id: string }[]>([])
+  const [lora, setLora] = useState("")
   const [name, setName] = useState("")
   const [control, setControl] = useState("")
   const [transcript, setTranscript] = useState("")
@@ -28,14 +30,23 @@ export function CreateVoiceDialog({
   // A preview belongs to the inputs it was made from: drop it when they change or the dialog closes.
   useEffect(() => {
     setPreviewUrl((old) => { if (old) URL.revokeObjectURL(old); return null })
-  }, [mode, control, transcript, file, open])
+  }, [mode, control, transcript, file, lora, open])
+
+  useEffect(() => {
+    if (!open) return
+    api<{ loras: { id: string }[] }>("/v1/loras").then((r) => setAdapters(r.loras.filter((a) => !a.id.endsWith("/step_0000000")))).catch(() => setAdapters([]))
+  }, [open])
 
   // Fields shared by "preview" and "save". Returns null (after a toast) when something is missing.
   function buildForm(): FormData | null {
     if (mode === "design" && !control.trim()) { toast.error("Describe the voice you want."); return null }
     if (mode === "clone" && !file) { toast.error("Upload a recording to clone."); return null }
+    if (mode === "lora" && !lora) { toast.error("Choose a fine-tuned adapter."); return null }
     const fd = new FormData()
-    if (mode === "design") {
+    if (mode === "lora") {
+      fd.append("lora", lora)
+      if (control.trim()) fd.append("control", control.trim())
+    } else if (mode === "design") {
       fd.append("control", control.trim())
     } else {
       fd.append("files", file as File)
@@ -93,10 +104,11 @@ export function CreateVoiceDialog({
           <DialogTitle>New voice</DialogTitle>
           <DialogDescription>Design a voice from a description, or clone one from a recording. Preview it first, save only if you like it.</DialogDescription>
         </DialogHeader>
-        <Tabs value={mode} onValueChange={(v) => setMode(v as "design" | "clone")}>
+        <Tabs value={mode} onValueChange={(v) => setMode(v as "design" | "clone" | "lora")}>
           <TabsList variant="line" className="w-full">
             <TabsTrigger value="design" className="flex-1 gap-2"><Wand2 className="size-4" /> Design</TabsTrigger>
             <TabsTrigger value="clone" className="flex-1 gap-2"><Mic className="size-4" /> Clone</TabsTrigger>
+            <TabsTrigger value="lora" className="flex-1 gap-2"><GraduationCap className="size-4" /> Fine-tuned</TabsTrigger>
           </TabsList>
           <TabsContent value="design" className="mt-5 space-y-4">
             <Field label="Voice description" hint="Be specific, e.g. “Mature male, calm and authoritative, warm tone, moderate pace”. One-word descriptions can sound weak.">
@@ -111,6 +123,17 @@ export function CreateVoiceDialog({
               <Textarea rows={2} className="rounded-2xl" value={transcript} onChange={(e) => setTranscript(e.target.value)} />
             </Field>
             <Field label="Default style (optional)" hint="Ignored when a transcript is given.">
+              <Input className="h-11 rounded-full" value={control} onChange={(e) => setControl(e.target.value)} />
+            </Field>
+          </TabsContent>
+          <TabsContent value="lora" className="mt-5 space-y-4">
+            <Field label="Fine-tuned adapter" hint={adapters.length ? "Trained on the Train page. “latest” is the final checkpoint." : "No adapters yet — train one on the Train page first."}>
+              <select className="h-11 w-full rounded-full border bg-background px-4 text-sm" value={lora} onChange={(e) => setLora(e.target.value)}>
+                <option value="">Select…</option>
+                {adapters.map((a) => <option key={a.id} value={a.id}>{a.id}</option>)}
+              </select>
+            </Field>
+            <Field label="Default style (optional)">
               <Input className="h-11 rounded-full" value={control} onChange={(e) => setControl(e.target.value)} />
             </Field>
           </TabsContent>

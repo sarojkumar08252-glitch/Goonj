@@ -3,6 +3,7 @@ import { VoicesProvider } from "@/hooks/use-voices"
 import AppLayout from "@/layout/app-layout"
 import ApiDocs from "@/pages/api-docs"
 import Studio from "@/pages/studio"
+import TrainPage from "@/pages/train"
 import UsagePage from "@/pages/usage"
 import Voices from "@/pages/voices"
 
@@ -13,6 +14,7 @@ export default function App() {
         <Route element={<AppLayout />}>
           <Route index element={<Studio />} />
           <Route path="voices" element={<Voices />} />
+          <Route path="train" element={<TrainPage />} />
           <Route path="usage" element={<UsagePage />} />
           <Route path="api" element={<ApiDocs />} />
           <Route path="*" element={<Navigate to="/" replace />} />
