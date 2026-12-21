@@ -1009,6 +1009,7 @@ async def preview_voice(
     control: Optional[str] = Form(None),
     prompt_text: Optional[str] = Form(None),
     seed: Optional[int] = Form(None),
+    cfg_value: Optional[float] = Form(None, ge=1.0, le=3.0),   # guidance strength (default 2.0)
     speed: float = Form(1.0),
     ambience: bool = Form(False),
     ambience_db: float = Form(-30.0),
@@ -1026,7 +1027,7 @@ async def preview_voice(
     wav = await _read_reference(files)
     body = TTSRequest(
         text=text, seed=seed if seed is not None else 42, lora=(lora or None),
-        voice_settings=VoiceSettings(speed=speed, ambience=ambience, ambience_db=ambience_db),
+        voice_settings=VoiceSettings(speed=speed, ambience=ambience, ambience_db=ambience_db, cfg_value=cfg_value),
     )
     with tempfile.TemporaryDirectory(prefix="goonj_preview_") as tmp:  # deleted even on errors
         voice = {"reference_wav": None, "prompt_text": "", "control": (control or "").strip(), "seed": body.seed}
@@ -1051,6 +1052,7 @@ async def add_voice(
     prompt_text: Optional[str] = Form(None),  # extension: exact transcript of the sample -> best cloning
     control: Optional[str] = Form(None),      # extension: default style instruction
     seed: Optional[int] = Form(None),
+    cfg_value: Optional[float] = Form(None, ge=1.0, le=3.0),  # extension: guidance strength saved with the voice
     lora: Optional[str] = Form(None),         # extension: fine-tuned adapter id ('run/checkpoint')
     denoise: bool = Form(False),              # extension: store a noise-cleaned copy of the recording
     xi_api_key: Optional[str] = Header(None),
@@ -1094,7 +1096,7 @@ async def add_voice(
         "seed": seed if seed is not None else 42,
         "lora": lora or None,
         "denoised": bool(denoise and parts),
-        "cfg_value": 2.0,
+        "cfg_value": cfg_value if cfg_value is not None else 2.0,
         "inference_timesteps": 10,
         "created": int(time.time()),
     }

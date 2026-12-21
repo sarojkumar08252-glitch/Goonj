@@ -9,7 +9,7 @@ import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { ScriptToolbar } from "@/components/script-toolbar"
 import { summarize, type Edit } from "@/lib/script"
-import { Field, fileCls } from "@/components/field"
+import { Field, SliderRow, fileCls } from "@/components/field"
 import { api } from "@/lib/api"
 import { useVoices } from "@/hooks/use-voices"
 
@@ -30,6 +30,10 @@ export function CreateVoiceDialog({
   const [denoise, setDenoise] = useState(false)
   const [transcribing, setTranscribing] = useState(false)
   const [asrLang, setAsrLang] = useState("")
+  const [seed, setSeed] = useState(42)
+  const [randomSeed, setRandomSeed] = useState(false)
+  const [lastSeed, setLastSeed] = useState<number | null>(null)  // seed of the take you last heard (when Random is on)
+  const [cfg, setCfg] = useState(2.0)
   const taRef = useRef<HTMLTextAreaElement>(null)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [previewing, setPreviewing] = useState(false)
@@ -37,7 +41,7 @@ export function CreateVoiceDialog({
   // A preview belongs to the inputs it was made from: drop it when they change or the dialog closes.
   useEffect(() => {
     setPreviewUrl((old) => { if (old) URL.revokeObjectURL(old); return null })
-  }, [mode, control, transcript, file, lora, denoise, open])
+  }, [mode, control, transcript, file, lora, denoise, seed, randomSeed, cfg, open])
 
   useEffect(() => {
     if (!open) return
@@ -45,11 +49,13 @@ export function CreateVoiceDialog({
   }, [open])
 
   // Fields shared by "preview" and "save". Returns null (after a toast) when something is missing.
-  function buildForm(): FormData | null {
+  function buildForm(useSeed: number): FormData | null {
     if (mode === "design" && !control.trim()) { toast.error("Describe the voice you want."); return null }
     if (mode === "clone" && !file) { toast.error("Upload a recording to clone."); return null }
     if (mode === "lora" && !lora) { toast.error("Choose a fine-tuned adapter."); return null }
     const fd = new FormData()
+    fd.append("seed", String(useSeed))
+    fd.append("cfg_value", cfg.toFixed(1))
     if (mode === "lora") {
       fd.append("lora", lora)
       if (control.trim()) fd.append("control", control.trim())
@@ -99,7 +105,8 @@ export function CreateVoiceDialog({
 
   async function preview() {
     if (!previewText.trim()) return toast.error("Type the text you want spoken in “Text to speak”.")
-    const fd = buildForm()
+    const useSeed = randomSeed ? Math.floor(Math.random() * 2 ** 31) : seed
+    const fd = buildForm(useSeed)
     if (!fd) return
     fd.append("text", previewText.trim())
     setPreviewing(true)
@@ -111,6 +118,7 @@ export function CreateVoiceDialog({
       }
       const blob = await res.blob()
       setPreviewUrl((old) => { if (old) URL.revokeObjectURL(old); return URL.createObjectURL(blob) })
+      setLastSeed(useSeed)
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Preview failed")
     } finally {
@@ -120,14 +128,14 @@ export function CreateVoiceDialog({
 
   async function save() {
     if (!name.trim()) return toast.error("Give the voice a name.")
-    const fd = buildForm()
+    const fd = buildForm(randomSeed ? (lastSeed ?? 42) : seed)  // Random on: keep the take you last heard
     if (!fd) return
     fd.append("name", name.trim())
     setSaving(true)
     try {
       const r = await api<{ voice_id: string }>("/v1/voices/add", { method: "POST", body: fd })
       toast.success("Voice saved")
-      setName(""); setControl(""); setTranscript(""); setFile(null); setDenoise(false)
+      setName(""); setControl(""); setTranscript(""); setFile(null); setDenoise(false); setLastSeed(null)
       await refresh()
       onOpenChange(false)
       onCreated?.(r.voice_id)
@@ -207,6 +215,25 @@ export function CreateVoiceDialog({
             <div className="mt-3 space-y-3">
               <ScriptToolbar getSelection={getSelection} onEdit={applyEdit} />
               {(() => { const i = summarize(previewText); return i.styled > 0 || i.pauses > 0 ? <p className="text-xs text-muted-foreground">Script mode: {i.styled} styled lines, {i.pauses} exact pauses ({Number(i.pauseSeconds.toFixed(1))} s)</p> : null })()}
+            </div>
+          </details>
+          <details className="rounded-2xl border bg-background p-3 text-sm">
+            <summary className="cursor-pointer select-none font-medium">Voice variation — seed &amp; CFG</summary>
+            <div className="mt-3 space-y-4">
+              <Field label="Seed" hint="The same seed gives the same take every time. Try a few different seeds (or Random) and keep the one that sounds best — it is saved with the voice.">
+                <div className="flex items-center gap-3">
+                  <Input type="number" min={0} disabled={randomSeed} value={seed} className="h-11 rounded-full" onChange={(e) => setSeed(Math.max(0, Math.floor(Number(e.target.value) || 0)))} />
+                  <label className="flex items-center gap-2 whitespace-nowrap text-sm">Random <Switch checked={randomSeed} onCheckedChange={setRandomSeed} /></label>
+                </div>
+                {randomSeed && lastSeed !== null && (
+                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                    Last take used seed <span className="font-mono text-foreground">{lastSeed}</span>
+                    <Button type="button" variant="outline" size="sm" className="h-7 rounded-full px-3 text-xs" onClick={() => { setSeed(lastSeed); setRandomSeed(false) }}>Use this seed</Button>
+                  </div>
+                )}
+              </Field>
+              <SliderRow label="CFG guidance" value={cfg} onChange={setCfg} min={1} max={3} step={0.1} fmt={(v) => v.toFixed(1)} />
+              <p className="text-xs text-muted-foreground">Lower (1.3–1.7) = freer, more natural variation. Higher (2.5–3) = sticks closer to your style and recording but can sound stiffer. Default 2.0.</p>
             </div>
           </details>
           <Button variant="outline" disabled={previewing || saving} onClick={preview} className="h-11 w-full rounded-full bg-background">
