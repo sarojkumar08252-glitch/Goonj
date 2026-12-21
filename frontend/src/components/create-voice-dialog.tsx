@@ -17,7 +17,7 @@ export function CreateVoiceDialog({
   open, onOpenChange, onCreated,
 }: { open: boolean; onOpenChange: (o: boolean) => void; onCreated?: (voiceId: string) => void }) {
   const { refresh } = useVoices()
-  const [mode, setMode] = useState<"design" | "clone" | "lora">("design")
+  const [mode, setMode] = useState<"design" | "clone" | "lora">("clone")
   const [adapters, setAdapters] = useState<{ id: string }[]>([])
   const [lora, setLora] = useState("")
   const [name, setName] = useState("")
@@ -155,8 +155,8 @@ export function CreateVoiceDialog({
         </DialogHeader>
         <Tabs value={mode} onValueChange={(v) => setMode(v as "design" | "clone" | "lora")}>
           <TabsList variant="line" className="w-full">
-            <TabsTrigger value="design" className="flex-1 gap-2"><Wand2 className="size-4" /> Design</TabsTrigger>
             <TabsTrigger value="clone" className="flex-1 gap-2"><Mic className="size-4" /> Clone</TabsTrigger>
+            <TabsTrigger value="design" className="flex-1 gap-2"><Wand2 className="size-4" /> Design</TabsTrigger>
             <TabsTrigger value="lora" className="flex-1 gap-2"><GraduationCap className="size-4" /> Fine-tuned</TabsTrigger>
           </TabsList>
           <TabsContent value="design" className="mt-5 space-y-4">
