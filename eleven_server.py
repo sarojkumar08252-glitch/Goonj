@@ -82,6 +82,7 @@ MAX_REF_SECONDS = 30
 LORA_DIR = Path(os.environ.get("GOONJ_LORA_DIR", ROOT / "lora"))  # lora/runs/<run>/{data,checkpoints,train.log}
 # One fixed LoRA shape for training AND serving, so any adapter can be hot-swapped onto the loaded model.
 LORA_CFG = {"enable_lm": True, "enable_dit": True, "enable_proj": False, "r": 32, "alpha": 32, "dropout": 0.0}
+ASR_MODEL = os.environ.get("GOONJ_ASR_MODEL", "large-v3")
 _RUN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
@@ -385,21 +386,31 @@ def _unload_model() -> None:
 
 # ----------------------------------------------------------------- transcribe + denoise (reference audio tools)
 def _get_asr():
-    """SenseVoiceSmall (small, multilingual incl. Hindi). Loaded on first use, dropped before training."""
+    """Whisper large-v3 (int8 on GPU, ~2 GB). Handles Hindi well. Loaded on first use, dropped before training."""
     if _state.get("asr") is None:
-        import torch
-        from funasr import AutoModel
+        from faster_whisper import WhisperModel
 
-        dev = "cuda:0" if torch.cuda.is_available() else "cpu"
-        log.info("Loading ASR model (SenseVoiceSmall) on %s ...", dev)
-        _state["asr"] = AutoModel(model="iic/SenseVoiceSmall", disable_update=True, log_level="ERROR", device=dev)
+        log.info("Loading ASR model (Whisper %s) ...", ASR_MODEL)
+        try:
+            _state["asr"] = WhisperModel(ASR_MODEL, device="cuda", compute_type="int8_float16")
+        except Exception:  # noqa: BLE001 - no GPU memory / cuda libs: slower but works
+            log.exception("Whisper on GPU failed, using CPU")
+            _state["asr"] = WhisperModel(ASR_MODEL, device="cpu", compute_type="int8")
     return _state["asr"]
 
 
-def transcribe_path(path: str) -> str:
-    """Runs on the GPU thread."""
-    res = _get_asr().generate(input=path, language="auto", use_itn=True)
-    return re.sub(r"<\|[^|]*\|>", "", res[0]["text"]).strip()
+def transcribe_path(path: str, language: Optional[str] = None) -> str:
+    """Runs on the GPU thread. `language` = ISO code like 'hi'/'en'; None = auto-detect."""
+    import librosa
+    import soundfile as sf
+
+    audio, sr = sf.read(path, dtype="float32")
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    if sr != 16000:
+        audio = librosa.resample(audio, orig_sr=sr, target_sr=16000)
+    segs, _ = _get_asr().transcribe(audio, language=language or None, beam_size=5, condition_on_previous_text=False)
+    return " ".join(s.text.strip() for s in segs).strip()
 
 
 def denoise_inplace(path: str) -> None:
@@ -808,6 +819,7 @@ async def _denoise_file(path: str) -> None:
 @app.post("/v1/voices/transcribe")
 async def transcribe_voice(
     files: List[UploadFile] = File(...),
+    language: Optional[str] = Form(None),   # e.g. "hi" or "en"; empty = auto-detect
     xi_api_key: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
 ):
@@ -827,7 +839,7 @@ async def transcribe_voice(
         p = Path(tmp) / "in.wav"
         sf.write(str(p), wav, 48000, subtype="PCM_16")
         try:
-            text = await asyncio.get_running_loop().run_in_executor(_gpu_pool, transcribe_path, str(p))
+            text = await asyncio.get_running_loop().run_in_executor(_gpu_pool, transcribe_path, str(p), (language or "").strip().lower()[:8] or None)
         except Exception as e:  # noqa: BLE001
             log.exception("transcribe failed")
             raise _err(500, "transcribe_failed", str(e)[:300])

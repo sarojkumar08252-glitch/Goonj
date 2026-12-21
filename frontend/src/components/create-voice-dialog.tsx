@@ -29,6 +29,7 @@ export function CreateVoiceDialog({
   const [previewText, setPreviewText] = useState("")
   const [denoise, setDenoise] = useState(false)
   const [transcribing, setTranscribing] = useState(false)
+  const [asrLang, setAsrLang] = useState("")
   const taRef = useRef<HTMLTextAreaElement>(null)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [previewing, setPreviewing] = useState(false)
@@ -82,6 +83,7 @@ export function CreateVoiceDialog({
     if (!file) return toast.error("Upload a recording first.")
     const fd = new FormData()
     fd.append("files", file)
+    if (asrLang) fd.append("language", asrLang)
     setTranscribing(true)
     try {
       const r = await api<{ text: string }>("/v1/voices/transcribe", { method: "POST", body: fd })
@@ -160,10 +162,17 @@ export function CreateVoiceDialog({
             </Field>
             <Field label="Transcript of the recording" hint="Only the words spoken INSIDE the uploaded recording — not the text you want to generate. Must match the audio exactly, or leave it empty. A wrong transcript makes the clone ramble or run long.">
               <Textarea rows={3} className="rounded-2xl" value={transcript} onChange={(e) => setTranscript(e.target.value)} />
-              <Button type="button" variant="outline" size="sm" className="rounded-full" disabled={!file || transcribing} onClick={transcribe}>
-                {transcribing ? <Loader2 className="size-3.5 animate-spin" /> : <AudioLines className="size-3.5" />}
-                {transcribing ? "Listening…" : "Transcribe recording"}
-              </Button>
+              <div className="flex items-center gap-2">
+                <Button type="button" variant="outline" size="sm" className="rounded-full" disabled={!file || transcribing} onClick={transcribe}>
+                  {transcribing ? <Loader2 className="size-3.5 animate-spin" /> : <AudioLines className="size-3.5" />}
+                  {transcribing ? "Listening…" : "Transcribe recording"}
+                </Button>
+                <select className="h-8 rounded-full border bg-background px-3 text-xs" value={asrLang} onChange={(e) => setAsrLang(e.target.value)} aria-label="Recording language">
+                  <option value="">Language: auto</option>
+                  <option value="hi">हिन्दी (Hindi)</option>
+                  <option value="en">English</option>
+                </select>
+              </div>
             </Field>
             <div className="flex items-start justify-between gap-4 rounded-2xl border p-3">
               <div className="space-y-0.5">
