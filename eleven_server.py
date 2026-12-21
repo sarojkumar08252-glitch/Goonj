@@ -376,10 +376,40 @@ def _unload_model() -> None:
     import torch
 
     _state["model"] = None
+    _state["asr"] = None
     _state["lora_active"] = None
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+# ----------------------------------------------------------------- transcribe + denoise (reference audio tools)
+def _get_asr():
+    """SenseVoiceSmall (small, multilingual incl. Hindi). Loaded on first use, dropped before training."""
+    if _state.get("asr") is None:
+        import torch
+        from funasr import AutoModel
+
+        dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+        log.info("Loading ASR model (SenseVoiceSmall) on %s ...", dev)
+        _state["asr"] = AutoModel(model="iic/SenseVoiceSmall", disable_update=True, log_level="ERROR", device=dev)
+    return _state["asr"]
+
+
+def transcribe_path(path: str) -> str:
+    """Runs on the GPU thread."""
+    res = _get_asr().generate(input=path, language="auto", use_itn=True)
+    return re.sub(r"<\|[^|]*\|>", "", res[0]["text"]).strip()
+
+
+def denoise_inplace(path: str) -> None:
+    """Runs on the GPU thread. Replaces the file with a denoised, loudness-normalised copy (ZipEnhancer)."""
+    den = getattr(_state["model"], "denoiser", None)
+    if den is None:
+        raise RuntimeError("Denoiser is not available on this server.")
+    out = path + ".clean.wav"
+    den.enhance(path, output_path=out)
+    os.replace(out, path)
 
 
 # ----------------------------------------------------------------- training job
@@ -765,6 +795,45 @@ async def _read_reference(files: List[UploadFile]) -> np.ndarray:
     return wav
 
 
+async def _denoise_file(path: str) -> None:
+    if _train_busy() or _state["model"] is None:
+        raise _err(503, "training_in_progress", "The model is being fine-tuned right now; try again when training finishes.")
+    try:
+        await asyncio.get_running_loop().run_in_executor(_gpu_pool, denoise_inplace, path)
+    except Exception as e:  # noqa: BLE001
+        log.exception("denoise failed")
+        raise _err(500, "denoise_failed", str(e)[:300])
+
+
+@app.post("/v1/voices/transcribe")
+async def transcribe_voice(
+    files: List[UploadFile] = File(...),
+    xi_api_key: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+):
+    """Extension: write down what is said in a recording (for the clone transcript). Nothing is stored."""
+    check_key(xi_api_key, authorization)
+    files = [f for f in files if f.filename]
+    if not files:
+        raise _err(422, "missing_input", "Upload an audio file.")
+    if _train_busy() or _state["model"] is None:
+        raise _err(503, "training_in_progress", "The model is being fine-tuned right now; try again when training finishes.")
+    wav = await _read_reference(files)
+    if len(wav) == 0:
+        raise _err(422, "missing_input", "Upload an audio file.")
+    import soundfile as sf
+
+    with tempfile.TemporaryDirectory(prefix="goonj_asr_") as tmp:
+        p = Path(tmp) / "in.wav"
+        sf.write(str(p), wav, 48000, subtype="PCM_16")
+        try:
+            text = await asyncio.get_running_loop().run_in_executor(_gpu_pool, transcribe_path, str(p))
+        except Exception as e:  # noqa: BLE001
+            log.exception("transcribe failed")
+            raise _err(500, "transcribe_failed", str(e)[:300])
+    return {"text": text, "seconds": round(len(wav) / 48000, 1)}
+
+
 @app.post("/v1/voices/preview")
 async def preview_voice(
     text: str = Form(...),
@@ -776,6 +845,7 @@ async def preview_voice(
     ambience: bool = Form(False),
     ambience_db: float = Form(-30.0),
     lora: Optional[str] = Form(None),
+    denoise: bool = Form(False),             # clean background noise from the uploaded recording first
     output_format: str = Query("mp3_44100_128"),
     xi_api_key: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
@@ -797,6 +867,8 @@ async def preview_voice(
 
             ref = Path(tmp) / "reference.wav"
             sf.write(str(ref), wav, 48000, subtype="PCM_16")
+            if denoise:
+                await _denoise_file(str(ref))
             voice.update(reference_wav=str(ref), prompt_text=(prompt_text or "").strip())
         audio, mime, rid = await _run_tts_voice(voice, "preview", body, output_format)
     return Response(audio, media_type=mime, headers={"request-id": rid})
@@ -812,6 +884,7 @@ async def add_voice(
     control: Optional[str] = Form(None),      # extension: default style instruction
     seed: Optional[int] = Form(None),
     lora: Optional[str] = Form(None),         # extension: fine-tuned adapter id ('run/checkpoint')
+    denoise: bool = Form(False),              # extension: store a noise-cleaned copy of the recording
     xi_api_key: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
 ):
@@ -837,6 +910,12 @@ async def add_voice(
         import soundfile as sf
 
         sf.write(str(ref), wav, 48000, subtype="PCM_16")
+        if denoise:
+            try:
+                await _denoise_file(str(ref))
+            except Exception:
+                shutil.rmtree(vdir, ignore_errors=True)
+                raise
     entry = {
         "name": name.strip(),
         "description": description,
@@ -846,6 +925,7 @@ async def add_voice(
         "control": (control or "").strip(),
         "seed": seed if seed is not None else 42,
         "lora": lora or None,
+        "denoised": bool(denoise and parts),
         "cfg_value": 2.0,
         "inference_timesteps": 10,
         "created": int(time.time()),

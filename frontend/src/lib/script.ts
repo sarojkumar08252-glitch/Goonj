@@ -15,6 +15,29 @@ export function insertAt(value: string, start: number, end: number, str: string)
   return { value: next, start: caret, end: caret }
 }
 
+/** After rewriting lines [from,to) into `block`, keep the caret/selection on the same text (style prefixes shift offsets). */
+function keepSelection(value: string, from: number, to: number, block: string, start: number, end: number): Edit {
+  const oldLines = value.slice(from, to).split("\n")
+  const newLines = block.split("\n")
+  const total = block.length - (to - from)
+  const map = (o: number) => {
+    if (o < from) return o
+    if (o >= to) return o + total
+    let pos = from, npos = from
+    for (let i = 0; i < oldLines.length; i++) {
+      const lineEnd = pos + oldLines[i].length
+      if (o <= lineEnd) {
+        if (o === lineEnd) return npos + newLines[i].length
+        return npos + Math.max(0, Math.min(newLines[i].length, o - pos + (newLines[i].length - oldLines[i].length)))
+      }
+      pos = lineEnd + 1
+      npos += newLines[i].length + 1
+    }
+    return o + total
+  }
+  return { value: value.slice(0, from) + block + value.slice(to), start: map(start), end: map(end) }
+}
+
 function lineBounds(value: string, start: number, end: number): [number, number] {
   const from = value.lastIndexOf("\n", Math.max(0, start - 1)) + 1
   const nl = value.indexOf("\n", end)
@@ -34,14 +57,14 @@ export function applyStyle(value: string, start: number, end: number, style: str
     return `${m[1]}(${joined})${line.slice(m[0].length)}`
   })
   const block = lines.join("\n")
-  return { value: value.slice(0, from) + block + value.slice(to), start: from, end: from + block.length }
+  return keepSelection(value, from, to, block, start, end)
 }
 
 /** Remove the (style) from the touched lines, or from every line when `all` is set. */
 export function clearStyles(value: string, start: number, end: number, all = false): Edit {
   const [from, to] = all ? [0, value.length] : lineBounds(value, start, end)
   const block = value.slice(from, to).split("\n").map((l) => l.replace(STYLE_AT_START, "$1")).join("\n")
-  return { value: value.slice(0, from) + block + value.slice(to), start: from, end: from + block.length }
+  return keepSelection(value, from, to, block, start, end)
 }
 
 /** Quick read-out shown under the editor. */
