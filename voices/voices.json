@@ -8,5 +8,19 @@
     "seed": 42,
     "cfg_value": 2.0,
     "inference_timesteps": 10
+  },
+  "b9f061b1642c46138a95": {
+    "name": "Dhami",
+    "description": null,
+    "labels": {},
+    "reference_wav": "voices/store/b9f061b1642c46138a95/reference.wav",
+    "prompt_text": "",
+    "control": "",
+    "seed": 42,
+    "lora": null,
+    "denoised": false,
+    "cfg_value": 1.6,
+    "inference_timesteps": 10,
+    "created": 1797866115
   }
 }
