@@ -83,6 +83,14 @@ LORA_DIR = Path(os.environ.get("GOONJ_LORA_DIR", ROOT / "lora"))  # lora/runs/<r
 # One fixed LoRA shape for training AND serving, so any adapter can be hot-swapped onto the loaded model.
 LORA_CFG = {"enable_lm": True, "enable_dit": True, "enable_proj": False, "r": 32, "alpha": 32, "dropout": 0.0}
 ASR_MODEL = os.environ.get("GOONJ_ASR_MODEL", "large-v3")
+# Fast engine (Nano-vLLM-VoxCPM): runs as a child process in its own virtualenv (needs torch >= 2.7) and batches
+# many requests on the GPU at once. If it is missing or fails, requests silently fall back to the model below.
+NANO_PY = os.environ.get("GOONJ_NANO_PY", "/root/nanovllm_trial/.venv/bin/python")
+NANO_PORT = int(os.environ.get("GOONJ_NANO_PORT", "8810"))
+NANO_ENABLED = os.environ.get("GOONJ_NANO", "1") != "0" and Path(NANO_PY).exists()
+NANO_LOG = ROOT / "usage" / "nano_engine.log"
+_nano_pool = ThreadPoolExecutor(max_workers=64, thread_name_prefix="nano")
+_nano: Dict[str, Any] = {"proc": None, "ready": False, "gen": 0}
 _RUN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
@@ -189,7 +197,48 @@ def mix_room_ambience(wav: np.ndarray, sr: int, level_db: float = -30.0) -> np.n
     return np.clip(wav + amb * gain, -1.0, 1.0)
 
 
+def _finish_audio(wav: np.ndarray, sr: int, speed: float, opts: dict) -> tuple[np.ndarray, int]:
+    if abs(speed - 1.0) > 1e-3:
+        import librosa
+
+        wav = librosa.effects.time_stretch(wav, rate=float(speed))
+    if opts.get("ambience"):
+        wav = mix_room_ambience(wav, sr, float(opts.get("ambience_db", -30.0)))
+    return np.clip(wav, -1.0, 1.0), sr
+
+
+def _synth_nano(voice: dict, text: str, speed: float, seed: Optional[int], opts: dict) -> tuple[np.ndarray, int]:
+    """Fast path: batched on the Nano-vLLM engine. Safe to call from many threads at once."""
+    control = (opts.get("control") or voice.get("control") or "").strip()
+    if control and not voice.get("prompt_text"):
+        text = f"({re.sub(r'[()（）]', '', control)}){text}"
+    payload: dict = {
+        "text": text,
+        "seed": int(seed if seed is not None else voice.get("seed", 42)),
+        "cfg_value": float(opts.get("cfg_value") or voice.get("cfg_value", 2.0)),
+    }
+    if voice.get("reference_wav"):
+        payload["ref_path"] = voice["reference_wav"]
+        if voice.get("prompt_text"):
+            payload["prompt_text"] = voice["prompt_text"]
+    wav, sr = _nano_generate(payload)
+    return _finish_audio(wav, sr, speed, opts)
+
+
 def synth(voice: dict, text: str, speed: float, seed: Optional[int], opts: Optional[dict] = None) -> tuple[np.ndarray, int]:
+    """Fast engine when available, otherwise (or on any engine error) the built-in model on the single GPU thread."""
+    opts = opts or {}
+    if _nano_usable(voice, opts):
+        try:
+            return _synth_nano(voice, text, speed, seed, opts)
+        except Exception:  # noqa: BLE001
+            log.exception("nano engine failed - falling back to the built-in model")
+    if threading.current_thread().name.startswith("gpu"):
+        return _synth_builtin(voice, text, speed, seed, opts)
+    return _gpu_pool.submit(_synth_builtin, voice, text, speed, seed, opts).result()
+
+
+def _synth_builtin(voice: dict, text: str, speed: float, seed: Optional[int], opts: Optional[dict] = None) -> tuple[np.ndarray, int]:
     """Runs on the single GPU thread. `opts` = per-request overrides (control, ambience, cfg, steps)."""
     opts = opts or {}
     model = _state["model"]
@@ -213,14 +262,7 @@ def synth(voice: dict, text: str, speed: float, seed: Optional[int], opts: Optio
         control = re.sub(r"[()（）]", "", control)
         kwargs["text"] = f"({control}){text}"
     wav = np.asarray(model.generate(**kwargs), dtype=np.float32)
-    sr = model.tts_model.sample_rate
-    if abs(speed - 1.0) > 1e-3:
-        import librosa
-
-        wav = librosa.effects.time_stretch(wav, rate=float(speed))
-    if opts.get("ambience"):
-        wav = mix_room_ambience(wav, sr, float(opts.get("ambience_db", -30.0)))
-    return np.clip(wav, -1.0, 1.0), sr
+    return _finish_audio(wav, model.tts_model.sample_rate, speed, opts)
 
 
 # ----------------------------------------------------------------- script markup
@@ -384,6 +426,113 @@ def _unload_model() -> None:
         torch.cuda.empty_cache()
 
 
+# ----------------------------------------------------------------- fast engine (Nano-vLLM) process
+def _nano_start() -> None:
+    """Start the engine child process (non-blocking); a watcher thread flips `ready` once it answers /health."""
+    if not NANO_ENABLED or (_nano["proc"] and _nano["proc"].poll() is None):
+        return
+    import urllib.request
+
+    NANO_LOG.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, GOONJ_NANO_PORT=str(NANO_PORT), GOONJ_MODEL_ID=MODEL_ID)
+    lf = open(NANO_LOG, "ab")
+    proc = subprocess.Popen([NANO_PY, str(ROOT / "nano_engine.py")], cwd=str(ROOT), env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+    _nano.update(proc=proc, ready=False)
+    _nano["gen"] += 1
+    gen = _nano["gen"]
+    log.info("Nano engine starting (pid %s) ...", proc.pid)
+
+    def watch():
+        t0 = time.time()
+        while _nano["gen"] == gen and proc.poll() is None and time.time() - t0 < 900:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{NANO_PORT}/health", timeout=3) as r:
+                    if json.loads(r.read()).get("ready"):
+                        _nano["ready"] = True
+                        log.info("Nano engine ready after %.0fs - fast generation is ON", time.time() - t0)
+                        return
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(3)
+        if _nano["gen"] == gen:
+            log.error("Nano engine did not become ready; using the built-in model only (see %s)", NANO_LOG)
+
+    threading.Thread(target=watch, name="nano-watch", daemon=True).start()
+
+
+def _nano_stop() -> None:
+    """Stop the engine and wait until its GPU memory is released."""
+    import signal
+
+    _nano["ready"] = False
+    _nano["gen"] += 1
+    proc = _nano.get("proc")
+    _nano["proc"] = None
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=30)
+    except Exception:  # noqa: BLE001
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+    time.sleep(2)  # let the driver reclaim memory
+    log.info("Nano engine stopped")
+
+
+_nano_retry = {"last": 0.0}
+
+
+def _nano_recover() -> None:
+    """The engine died: free whatever it left on the GPU and start it again (at most once a minute)."""
+    import signal
+
+    if not NANO_ENABLED or _train_busy() or time.time() - _nano_retry["last"] < 60:
+        return
+    _nano_retry["last"] = time.time()
+    _nano["ready"] = False
+    proc = _nano.get("proc")
+    if proc is not None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # its worker process can outlive it and hold GPU memory
+        except Exception:  # noqa: BLE001
+            pass
+        _nano["proc"] = None
+        time.sleep(3)
+    log.warning("Nano engine is not running - restarting it (requests use the built-in model meanwhile)")
+    _nano_start()
+
+
+def _nano_usable(voice: dict, opts: Optional[dict]) -> bool:
+    """Fast path only for plain generation. LoRA adapters and training stay on the built-in model."""
+    opts = opts or {}
+    if not _nano["ready"] or _train_busy():
+        return False
+    proc = _nano.get("proc")
+    if proc is None or proc.poll() is not None:
+        _nano_recover()
+        return False
+    return not (opts.get("lora") or voice.get("lora"))
+
+
+def _nano_generate(payload: dict) -> tuple[np.ndarray, int]:
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{NANO_PORT}/generate", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            sr = int(r.headers.get("X-Sample-Rate", "48000"))
+            return np.frombuffer(r.read(), dtype="<f4").astype(np.float32), sr
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"nano engine {e.code}: {e.read()[:200]!r}") from e
+
+
 # ----------------------------------------------------------------- transcribe + denoise (reference audio tools)
 def _get_asr():
     """Whisper large-v3 (int8 on GPU, ~2 GB). Handles Hindi well. Loaded on first use, dropped before training."""
@@ -439,6 +588,7 @@ def _train_thread(run: str, cfg_path: Path, log_path: Path, iters: int) -> None:
     loop = _state["loop"]
     try:
         # wait for in-flight generations, then free the GPU on the GPU thread (so nothing overlaps)
+        _nano_stop()
         _gpu_pool.submit(_unload_model).result(timeout=300)
         _train.update(status="running", started=time.time())
         with open(log_path, "w", encoding="utf-8") as lf:
@@ -465,6 +615,7 @@ def _train_thread(run: str, cfg_path: Path, log_path: Path, iters: int) -> None:
             log.exception("model reload after training failed")
             _train["error"] = "Model reload failed - restart the server."
         _train["finishing_reload"] = False
+        _nano_start()
         _train.pop("proc", None)
         log.info("training %s finished: %s", run, _train.get("status"))
 
@@ -481,7 +632,11 @@ async def lifespan(_: FastAPI):
     t = time.time()
     await asyncio.get_running_loop().run_in_executor(_gpu_pool, synth, first, "Namaste.", 1.0, 1)
     log.info("Warm-up done in %.1fs. Voices: %s", time.time() - t, list(_state["voices"]))
-    yield
+    _nano_start()
+    try:
+        yield
+    finally:
+        _nano_stop()
 
 
 app = FastAPI(title="Goonj ElevenLabs-compatible TTS", lifespan=lifespan)
@@ -563,7 +718,8 @@ async def _run_tts_voice(voice: dict, voice_id: str, body: TTSRequest, output_fo
             }
             if vs else {"lora": body.lora}
         )
-        wav, sr = await loop.run_in_executor(_gpu_pool, synth_script, voice, text, float(speed), body.seed, opts)
+        pool = _nano_pool if _nano_usable(voice, opts) else _gpu_pool
+        wav, sr = await loop.run_in_executor(pool, synth_script, voice, text, float(speed), body.seed, opts)
         audio, mime = await asyncio.to_thread(encode_audio, wav, sr, output_format)
     except HTTPException:
         raise
@@ -1157,7 +1313,7 @@ async def loras(xi_api_key: Optional[str] = Header(None), authorization: Optiona
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "model_loaded": _state["model"] is not None, "pending": _state["pending"], "max_queue": MAX_QUEUE, "training": _train_busy()}
+    return {"status": "ok", "model_loaded": _state["model"] is not None, "pending": _state["pending"], "max_queue": MAX_QUEUE, "training": _train_busy(), "fast_engine": {"enabled": NANO_ENABLED, "ready": bool(_nano["ready"])}}
 
 
 if __name__ == "__main__":

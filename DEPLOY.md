@@ -56,3 +56,21 @@ The UI asks for the admin key on the Usage and Train pages (it is stored in the 
 - Fine-tuning (Train page) takes the whole GPU: voice generation is off until it finishes.
 - Both services are started with `nohup`; they do not survive a reboot until you add systemd units.
 - Only train / clone voices that are yours or whose owner consented.
+
+## Fast engine (Nano-vLLM) — optional, 20x faster for many users at once
+
+Goonj starts a second, batching engine ([Nano-vLLM-VoxCPM](https://pypi.org/project/nano-vllm-voxcpm/)) as a child process.
+On an L4 it served 30 simultaneous requests in ~7 s instead of ~146 s. It needs torch ≥ 2.7, so it lives in its own virtualenv:
+
+```bash
+scripts/setup_nano.sh          # creates /root/nanovllm_trial/.venv (override with GOONJ_NANO_VENV)
+```
+
+- If that interpreter exists, `eleven_server.py` starts it on its own and `/health` shows `fast_engine.ready: true` (~30 s after start).
+  Set `GOONJ_NANO_PY=/path/to/python` for another location, or `GOONJ_NANO=0` to switch it off.
+- Used for normal generation (design, clone, ultimate clone, styles, script mode). **Falls back to the built-in model** for LoRA voices,
+  while training runs, and if the engine ever crashes (it restarts itself). Denoise and Transcribe always use the built-in side.
+- GPU memory: about 9 GB for the engine on top of the ~9 GB built-in model (+~2 GB when Whisper is loaded). On a smaller GPU lower
+  `GOONJ_NANO_GPU_UTIL` (default 0.38) or set `GOONJ_NANO=0`.
+- Training stops the engine first and starts it again afterwards, like the built-in model.
+- Per-request `inference_timesteps` is fixed at engine start (`GOONJ_NANO_TIMESTEPS`, default 10) and `normalize` is not applied on this path.
