@@ -57,6 +57,15 @@ The UI asks for the admin key on the Usage and Train pages (it is stored in the 
 - Both services are started with `nohup`; they do not survive a reboot until you add systemd units.
 - Only train / clone voices that are yours or whose owner consented.
 
+## API keys for users (self-service)
+
+Anyone who can open the UI can create their own key on the **API keys** page (name + email; `POST /account/keys`).
+The key is shown once and only its SHA-256 hash is stored in `usage/usage.db` (table `api_keys`, so the normal backup covers it).
+Usage is tracked per key: users see their own on the same page (`GET /account/usage` with their key) and you see everyone's on the
+**Usage** page ("API key owners": name, email, requests, characters, audio, Revoke/Restore).
+Keys from `GOONJ_API_KEYS` keep working as before. Limits: `GOONJ_MAX_KEYS_PER_EMAIL` (3), `GOONJ_SIGNUPS_PER_IP_HOUR` (5).
+`GOONJ_SIGNUP=0` closes sign-up. The email is **not verified** (no mail is sent), so treat it as a label, not proof.
+
 ## Fast engine (Nano-vLLM) — optional, 20x faster for many users at once
 
 Goonj starts a second, batching engine ([Nano-vLLM-VoxCPM](https://pypi.org/project/nano-vllm-voxcpm/)) as a child process.

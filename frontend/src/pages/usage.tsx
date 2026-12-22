@@ -14,6 +14,10 @@ type KeyRow = {
   latency_avg_s: number | null; latency_p95_s: number | null; last_request: string
 }
 type Usage = { window: string; in_flight_now: number; max_queue: number; keys: KeyRow[] }
+type Owner = {
+  key_id: string; name: string; email: string; prefix: string; created: string; revoked: boolean
+  requests: number; fulfilled: number; characters: number; audio_seconds: number; last_request: string | null
+}
 type Point = { time: string; key: string; requests: number; fulfilled: number }
 
 const WINDOWS = [
@@ -41,6 +45,8 @@ export default function UsagePage() {
   const [auto, setAuto] = useState(true)
   const [data, setData] = useState<Usage | null>(null)
   const [points, setPoints] = useState<Point[]>([])
+  const [owners, setOwners] = useState<Owner[]>([])
+  const [signup, setSignup] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
 
@@ -50,11 +56,12 @@ export default function UsagePage() {
     try {
       const headers = { "x-admin-key": adminKey }
       const bucket = win === "1h" ? "minute" : win === "24h" ? "hour" : "day"
-      const [u, t] = await Promise.all([
+      const [u, t, o] = await Promise.all([
         api<Usage>(`/admin/usage?window=${win}`, { headers }),
         api<Point[]>(`/admin/usage/timeline?window=${win}&bucket=${bucket}`, { headers }),
+        api<{ signup_enabled: boolean; keys: Owner[] }>("/admin/keys", { headers }),
       ])
-      setData(u); setPoints(t); setError(null)
+      setData(u); setPoints(t); setOwners(o.keys); setSignup(o.signup_enabled); setError(null)
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not load usage")
       setData(null)
@@ -69,6 +76,16 @@ export default function UsagePage() {
     const t = setInterval(() => void load(), 10000)
     return () => clearInterval(t)
   }, [auto, adminKey, load])
+
+  async function setRevoked(id: string, revoke: boolean) {
+    if (revoke && !window.confirm("Switch this key off? Apps using it stop working immediately.")) return
+    try {
+      await api(`/admin/keys/${id}/${revoke ? "revoke" : "restore"}`, { method: "POST", headers: { "x-admin-key": adminKey } })
+      void load()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed")
+    }
+  }
 
   function saveKey() {
     localStorage.setItem("goonj_admin_key", draft.trim())
@@ -152,6 +169,42 @@ export default function UsagePage() {
               ))}
             </div>
           )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>API key owners</CardTitle>
+          <CardDescription>Keys people created themselves on the API keys page{signup ? "" : " (sign-up is switched off on this server)"}. Revoke stops a key at once.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Name</TableHead><TableHead>Email</TableHead><TableHead>Key</TableHead><TableHead>Created</TableHead>
+                <TableHead className="text-right">Requests</TableHead><TableHead className="text-right">Characters</TableHead>
+                <TableHead className="text-right">Audio</TableHead><TableHead className="text-right">Last</TableHead><TableHead />
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {owners.map((o) => (
+                <TableRow key={o.key_id} className={o.revoked ? "opacity-50" : ""}>
+                  <TableCell className="font-medium">{o.name}</TableCell>
+                  <TableCell className="text-xs">{o.email}</TableCell>
+                  <TableCell className="font-mono text-xs">{o.prefix}… <span className="text-muted-foreground">({o.key_id})</span></TableCell>
+                  <TableCell className="text-xs text-muted-foreground">{o.created}</TableCell>
+                  <TableCell className="text-right tabular-nums">{n(o.requests)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{n(o.characters)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{(o.audio_seconds / 60).toFixed(1)} min</TableCell>
+                  <TableCell className="text-right text-xs text-muted-foreground">{o.last_request ?? "—"}</TableCell>
+                  <TableCell className="text-right">
+                    <Button variant="ghost" size="sm" className="rounded-full" onClick={() => void setRevoked(o.key_id, !o.revoked)}>{o.revoked ? "Restore" : "Revoke"}</Button>
+                  </TableCell>
+                </TableRow>
+              ))}
+              {owners.length === 0 && <TableRow><TableCell colSpan={9} className="py-8 text-center text-muted-foreground">No self-service keys yet.</TableCell></TableRow>}
+            </TableBody>
+          </Table>
         </CardContent>
       </Card>
 

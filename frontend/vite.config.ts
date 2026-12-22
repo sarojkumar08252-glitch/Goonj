@@ -19,6 +19,8 @@ export default defineConfig({
       '/v1': { target: API, headers: { 'xi-api-key': KEY } },
       // admin + health pass through untouched: the Usage page asks for the admin key in the browser.
       '/admin': { target: API },
+      // self-service keys: the user's own key is sent from the browser, so nothing is injected here
+      '/account': { target: API, xfwd: true },
       '/health': { target: API },
     },
   },

@@ -69,6 +69,13 @@ for _item in os.environ.get("GOONJ_API_KEYS", "").split(","):
         KEY_LABELS[_item] = f"{_item[:4]}...{_item[-2:]}"
 API_KEYS = set(KEY_LABELS)
 ADMIN_KEY = os.environ.get("GOONJ_ADMIN_KEY", "").strip()
+# Self-service keys: anyone can create their own key (name + email) on the Keys page / POST /account/keys.
+# They are stored hashed in usage.db; usage is tracked per key. GOONJ_SIGNUP=0 closes sign-up (admin can still revoke keys).
+SIGNUP_ENABLED = os.environ.get("GOONJ_SIGNUP", "1") != "0"
+MAX_KEYS_PER_EMAIL = int(os.environ.get("GOONJ_MAX_KEYS_PER_EMAIL", "3"))
+SIGNUPS_PER_IP_HOUR = int(os.environ.get("GOONJ_SIGNUPS_PER_IP_HOUR", "5"))
+_user_keys: Dict[str, dict] = {}  # sha256(api key) -> {"id","name","email","label"}  (active keys only)
+_signup_hits: Dict[str, list] = {}
 USAGE_DB = Path(os.environ.get("GOONJ_USAGE_DB", ROOT / "usage" / "usage.db"))
 
 # GPU work is serialized: seed handling is process-global, so >1 thread would let
@@ -154,12 +161,30 @@ def decode_to_mono(data: bytes, sr: int = 48000) -> np.ndarray:
     return np.frombuffer(proc.stdout, dtype=np.float32)
 
 
-def check_key(xi_api_key: Optional[str], authorization: Optional[str]) -> None:
+def _key_hash(key: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def _label_for(key: Optional[str]) -> Optional[str]:
+    """Usage label of a valid key (env keys: their label; self-service keys: 'name (id)'), else None."""
+    if not key:
+        return None
+    if key in API_KEYS:
+        return KEY_LABELS[key]
+    row = _user_keys.get(_key_hash(key))
+    return row["label"] if row else None
+
+
+def check_key(xi_api_key: Optional[str], authorization: Optional[str]) -> str:
     key = xi_api_key
     if not key and authorization and authorization.lower().startswith("bearer "):
         key = authorization[7:].strip()
-    if not key or key not in API_KEYS:
+    label = _label_for(key)
+    if label is None:
         raise _err(401, "invalid_api_key", "Invalid or missing xi-api-key.")
+    return label
 
 
 _FMT = re.compile(r"^(mp3|pcm|ulaw|wav)_(\d+)(?:_(\d+))?$")
@@ -840,8 +865,8 @@ def _train_thread(run: str, cfg_path: Path, log_path: Path, iters: int) -> None:
 # ----------------------------------------------------------------- app
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    if not API_KEYS:
-        raise SystemExit("Set GOONJ_API_KEYS (comma separated) before starting, e.g. GOONJ_API_KEYS=my-secret-key")
+    if not API_KEYS and not _user_keys and not SIGNUP_ENABLED:
+        raise SystemExit("Set GOONJ_API_KEYS (comma separated) before starting, e.g. GOONJ_API_KEYS=my-secret-key, or leave sign-up on (GOONJ_SIGNUP=1)")
     _state["voices"] = load_voices()
     _state["loop"] = asyncio.get_running_loop()
     if NANO_ENABLED:
@@ -1027,9 +1052,16 @@ _db.execute(
         ts REAL, key_label TEXT, method TEXT, endpoint TEXT, voice_id TEXT,
         status INTEGER, chars INTEGER, audio_sec REAL, latency REAL, ip TEXT)"""
 )
+_db.execute(
+    """CREATE TABLE IF NOT EXISTS api_keys (
+        id TEXT PRIMARY KEY, name TEXT, email TEXT, key_hash TEXT UNIQUE, prefix TEXT,
+        created REAL, revoked REAL, ip TEXT)"""
+)
 _db.execute("CREATE INDEX IF NOT EXISTS idx_req_ts ON requests(ts)")
 _db.execute("CREATE INDEX IF NOT EXISTS idx_req_key ON requests(key_label, ts)")
 _db.commit()
+for _id, _name, _email, _hash in _db.execute("SELECT id,name,email,key_hash FROM api_keys WHERE revoked IS NULL"):
+    _user_keys[_hash] = {"id": _id, "name": _name, "email": _email, "label": f"{_name} ({_id})"}
 _req_meta: Dict[str, dict] = {}  # request-id -> {chars, audio_sec}, consumed by the middleware
 
 
@@ -1045,11 +1077,11 @@ def _extract_key(request: Request) -> Optional[str]:
 @app.middleware("http")
 async def usage_middleware(request: Request, call_next):
     path = request.url.path
-    if path == "/health" or path.startswith("/admin"):
+    if path == "/health" or path.startswith(("/admin", "/account")):
         return await call_next(request)
     t0 = time.time()
     key = _extract_key(request)
-    label = KEY_LABELS.get(key or "", "unauthenticated")
+    label = _label_for(key) or "unauthenticated"
     status, rid, response = 500, None, None
     try:
         response = await call_next(request)
@@ -1089,6 +1121,141 @@ def _since(window: str) -> float:
     if not m:
         raise _err(422, "invalid_window", "window must be like 30m, 24h, 7d or all.")
     return time.time() - int(m.group(1)) * {"m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+# ----------------------------------------------------------------- self-service API keys (/account/*) + admin key list
+_EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$")
+_TTS_WHERE = "(endpoint LIKE '/v1/text-to-speech/%' OR endpoint='/v1/voices/preview')"
+
+
+class NewKey(BaseModel):
+    name: str = Field(min_length=2, max_length=60)
+    email: str = Field(max_length=120)
+
+
+def _client_ip(request: Request) -> str:
+    ip = request.client.host if request.client else "?"
+    if ip in ("127.0.0.1", "::1"):  # behind the UI's dev proxy
+        ip = request.headers.get("x-forwarded-for", ip).split(",")[0].strip() or ip
+    return ip
+
+
+def _usage_totals(label: str, since: float = 0.0) -> dict:
+    with _db_lock:
+        r = _db.execute(
+            f"SELECT COUNT(*), COALESCE(SUM(status BETWEEN 200 AND 299),0), COALESCE(SUM(chars),0), COALESCE(SUM(audio_sec),0), MAX(ts) "
+            f"FROM requests WHERE key_label=? AND ts>=? AND {_TTS_WHERE}", (label, since),
+        ).fetchone()
+    return {"requests": r[0], "fulfilled": int(r[1]), "characters": int(r[2]), "audio_seconds": round(float(r[3]), 1),
+            "last_request": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r[4])) if r[4] else None}
+
+
+@app.post("/account/keys")
+async def create_key(body: NewKey, request: Request):
+    """Public: create your own API key. The key is shown ONCE (only a hash is stored)."""
+    if not SIGNUP_ENABLED:
+        raise _err(403, "signup_disabled", "Creating new API keys is switched off on this server.")
+    name, email = " ".join(body.name.split()), body.email.strip().lower()
+    if len(name) < 2:
+        raise _err(422, "invalid_name", "Enter your name.")
+    if not _EMAIL_RE.match(email):
+        raise _err(422, "invalid_email", "Enter a valid email address.")
+    ip, now = _client_ip(request), time.time()
+    hits = [t for t in _signup_hits.get(ip, []) if now - t < 3600]
+    if len(hits) >= SIGNUPS_PER_IP_HOUR:
+        raise _err(429, "too_many_signups", "Too many keys created from this address. Try again in an hour.")
+    import secrets
+
+    key = "gk_" + secrets.token_urlsafe(24)
+    kid = secrets.token_hex(3)
+    with _db_lock:
+        active = _db.execute("SELECT COUNT(*) FROM api_keys WHERE lower(email)=? AND revoked IS NULL", (email,)).fetchone()[0]
+        if active >= MAX_KEYS_PER_EMAIL:
+            raise _err(429, "too_many_keys", f"This email already has {active} active keys. Revoke one first.")
+        _db.execute("INSERT INTO api_keys VALUES (?,?,?,?,?,?,NULL,?)", (kid, name, email, _key_hash(key), key[:7], now, ip))
+        _db.commit()
+    _signup_hits[ip] = [*hits, now]
+    _user_keys[_key_hash(key)] = {"id": kid, "name": name, "email": email, "label": f"{name} ({kid})"}
+    log.info("API key created: %s (%s)", kid, name)
+    return {"api_key": key, "key_id": kid, "name": name, "email": email,
+            "note": "Copy this key now - it is not shown again. Send it as the xi-api-key header."}
+
+
+def _my_row(xi_api_key: Optional[str], authorization: Optional[str]) -> dict:
+    label = check_key(xi_api_key, authorization)
+    key = xi_api_key or authorization[7:].strip()
+    row = _user_keys.get(_key_hash(key))
+    return row or {"id": None, "name": label, "email": None, "label": label}
+
+
+@app.get("/account/usage")
+async def my_usage(xi_api_key: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
+    """Usage of the key sent in the header: totals for 24 h / 7 days / all time and the latest requests."""
+    row = _my_row(xi_api_key, authorization)
+    now = time.time()
+    with _db_lock:
+        recent = _db.execute(
+            f"SELECT ts,endpoint,voice_id,status,chars,audio_sec,latency FROM requests WHERE key_label=? AND {_TTS_WHERE} ORDER BY ts DESC LIMIT 20",
+            (row["label"],),
+        ).fetchall()
+    return {
+        "key_id": row["id"], "name": row["name"], "email": row["email"],
+        "windows": {"24h": _usage_totals(row["label"], now - 86400), "7d": _usage_totals(row["label"], now - 7 * 86400), "all": _usage_totals(row["label"])},
+        "recent": [{"time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r[0])), "endpoint": r[1], "voice_id": r[2], "status": r[3],
+                    "chars": r[4], "audio_sec": round(r[5] or 0, 1), "latency_s": round(r[6], 2)} for r in recent],
+    }
+
+
+@app.delete("/account/key")
+async def revoke_my_key(xi_api_key: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
+    """Switch off the key sent in the header (self-service keys only)."""
+    row = _my_row(xi_api_key, authorization)
+    if not row["id"]:
+        raise _err(403, "not_revocable", "This key is configured on the server and cannot be revoked here.")
+    _set_revoked(row["id"], True)
+    return {"revoked": row["id"]}
+
+
+def _set_revoked(kid: str, revoked: bool) -> None:
+    with _db_lock:
+        r = _db.execute("SELECT name,email,key_hash FROM api_keys WHERE id=?", (kid,)).fetchone()
+        if not r:
+            raise _err(404, "key_not_found", "No such key.")
+        _db.execute("UPDATE api_keys SET revoked=? WHERE id=?", (time.time() if revoked else None, kid))
+        _db.commit()
+    if revoked:
+        _user_keys.pop(r[2], None)
+    else:
+        _user_keys[r[2]] = {"id": kid, "name": r[0], "email": r[1], "label": f"{r[0]} ({kid})"}
+    log.info("API key %s %s", kid, "revoked" if revoked else "restored")
+
+
+@app.get("/admin/keys")
+async def admin_keys(x_admin_key: Optional[str] = Header(None)):
+    """Every self-service key with its owner and all-time usage."""
+    check_admin(x_admin_key)
+    with _db_lock:
+        rows = _db.execute("SELECT id,name,email,prefix,created,revoked,ip FROM api_keys ORDER BY created DESC").fetchall()
+    out = []
+    for kid, name, email, prefix, created, revoked, ip in rows:
+        out.append({"key_id": kid, "name": name, "email": email, "prefix": prefix, "label": f"{name} ({kid})", "ip": ip,
+                    "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(created)), "revoked": revoked is not None,
+                    **_usage_totals(f"{name} ({kid})")})
+    return {"signup_enabled": SIGNUP_ENABLED, "keys": out}
+
+
+@app.post("/admin/keys/{key_id}/revoke")
+async def admin_revoke_key(key_id: str, x_admin_key: Optional[str] = Header(None)):
+    check_admin(x_admin_key)
+    _set_revoked(key_id, True)
+    return {"revoked": key_id}
+
+
+@app.post("/admin/keys/{key_id}/restore")
+async def admin_restore_key(key_id: str, x_admin_key: Optional[str] = Header(None)):
+    check_admin(x_admin_key)
+    _set_revoked(key_id, False)
+    return {"restored": key_id}
 
 
 @app.get("/admin/usage")

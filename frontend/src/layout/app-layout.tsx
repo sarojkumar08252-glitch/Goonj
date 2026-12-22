@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { NavLink, Outlet, useLocation } from "react-router-dom"
-import { AudioLines, BookOpen, Library, Activity, GraduationCap, Mic } from "lucide-react"
+import { AudioLines, BookOpen, Library, Activity, GraduationCap, KeyRound, Mic } from "lucide-react"
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader,
   SidebarInset, SidebarMenu, SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarRail, SidebarTrigger,
@@ -12,6 +12,7 @@ const NAV = [
   { to: "/", label: "Studio", icon: Mic, title: "Studio", sub: "Generate speech with any saved voice" },
   { to: "/voices", label: "Voices", icon: Library, title: "Voices", sub: "Design, clone and manage voices" },
   { to: "/train", label: "Train", icon: GraduationCap, title: "Train", sub: "Fine-tune a voice with LoRA" },
+  { to: "/keys", label: "API keys", icon: KeyRound, title: "API keys", sub: "Create your key and see its usage" },
   { to: "/usage", label: "Usage", icon: Activity, title: "Usage", sub: "Requests per API key" },
   { to: "/api", label: "API", icon: BookOpen, title: "API", sub: "ElevenLabs-compatible endpoints" },
 ]
