@@ -91,6 +91,18 @@ NANO_ENABLED = os.environ.get("GOONJ_NANO", "1") != "0" and Path(NANO_PY).exists
 NANO_LOG = ROOT / "usage" / "nano_engine.log"
 _nano_pool = ThreadPoolExecutor(max_workers=64, thread_name_prefix="nano")
 _nano: Dict[str, Any] = {"proc": None, "ready": False, "gen": 0}
+# While the fast engine is up the built-in model (~9 GB) is not kept in GPU memory: it loads on demand (LoRA voices,
+# fallback, denoise) and is dropped again after this many idle seconds (0 = keep it once loaded).
+IDLE_UNLOAD_S = float(os.environ.get("GOONJ_IDLE_UNLOAD_S", "600"))
+# Long text / long scripts are cut at sentence ends into pieces of about this many characters (0 = off), and the pieces
+# are generated in parallel on the fast engine.
+CHUNK_CHARS = int(os.environ.get("GOONJ_CHUNK_CHARS", "160"))
+CHUNK_GAP_S = 0.12
+_chunk_pool = ThreadPoolExecutor(max_workers=64, thread_name_prefix="chunk")
+# Finished audio is kept on disk, so the same request (same voice, text, settings) is answered instantly.
+CACHE_DIR = Path(os.environ.get("GOONJ_CACHE_DIR", ROOT / "usage" / "cache"))
+CACHE_MAX_BYTES = int(float(os.environ.get("GOONJ_CACHE_MB", "512")) * 1024 * 1024)
+_inflight: Dict[str, "asyncio.Future"] = {}
 _RUN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
@@ -174,6 +186,83 @@ def encode_audio(wav: np.ndarray, sr: int, output_format: str) -> tuple[bytes, s
     return proc.stdout, _MIME[kind]
 
 
+# ----------------------------------------------------------------- result cache (finished, encoded audio on disk)
+def _cache_key(voice: dict, text: str, speed: float, seed: Optional[int], opts: dict, fmt: str) -> Optional[str]:
+    """Same voice settings + reference audio + text + options -> same key. Room ambience is random per take: never cached."""
+    if CACHE_MAX_BYTES <= 0 or opts.get("ambience"):
+        return None
+    import hashlib
+
+    stats = []
+    ref = voice.get("reference_wav")
+    if ref:
+        try:
+            st = os.stat(ref)
+            stats.append([ref, st.st_mtime_ns, st.st_size])
+        except OSError:
+            return None
+    lora = opts.get("lora") or voice.get("lora")
+    if lora:
+        d = adapter_path(lora)
+        if d is None:
+            return None
+        stats.append([lora, max(f.stat().st_mtime_ns for f in d.iterdir() if f.is_file())])
+    blob = json.dumps([voice, stats, text, round(float(speed), 4), seed, {k: v for k, v in opts.items() if v is not None}, fmt], sort_keys=True, default=str, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _cache_paths(key: str) -> tuple[Path, Path]:
+    d = CACHE_DIR / key[:2]
+    return d / f"{key}.bin", d / f"{key}.json"
+
+
+def _cache_get(key: str) -> Optional[tuple[bytes, str, float]]:
+    binp, metap = _cache_paths(key)
+    try:
+        meta = json.loads(metap.read_text(encoding="utf-8"))
+        data = binp.read_bytes()
+        os.utime(binp)  # recently used = kept longest
+        return data, meta["mime"], float(meta["audio_sec"])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _cache_put(key: str, audio: bytes, mime: str, audio_sec: float) -> None:
+    try:
+        binp, metap = _cache_paths(key)
+        binp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = binp.with_suffix(f".tmp{os.getpid()}{threading.get_ident()}")
+        tmp.write_bytes(audio)
+        os.replace(tmp, binp)
+        metap.write_text(json.dumps({"mime": mime, "audio_sec": audio_sec}), encoding="utf-8")
+        _cache_trim()
+    except Exception:  # noqa: BLE001
+        log.exception("cache write failed")
+
+
+_cache_lock = threading.Lock()
+
+
+def _cache_trim() -> None:
+    """Keep the cache under its size limit by removing the least recently used entries."""
+    if not _cache_lock.acquire(blocking=False):
+        return
+    try:
+        files = [(f.stat().st_mtime, f.stat().st_size, f) for f in CACHE_DIR.glob("*/*.bin")]
+        total = sum(sz for _, sz, _ in files)
+        if total <= CACHE_MAX_BYTES:
+            return
+        target = CACHE_MAX_BYTES * 0.85
+        for _, sz, f in sorted(files, key=lambda x: x[0]):
+            f.unlink(missing_ok=True)
+            f.with_suffix(".json").unlink(missing_ok=True)
+            total -= sz
+            if total <= target:
+                break
+    finally:
+        _cache_lock.release()
+
+
 def _synthetic_room_tone(n: int, sr: int, rng: np.random.Generator) -> np.ndarray:
     """Soft low-passed pink-ish noise with slow level drift, to mimic a quiet room."""
     white = rng.standard_normal(n).astype(np.float32)
@@ -238,9 +327,20 @@ def synth(voice: dict, text: str, speed: float, seed: Optional[int], opts: Optio
     return _gpu_pool.submit(_synth_builtin, voice, text, speed, seed, opts).result()
 
 
+def _ensure_model() -> None:
+    """GPU thread only: the built-in model is loaded the first time something needs it."""
+    _state["gpu_used"] = time.time()
+    if _state["model"] is None:
+        t = time.time()
+        _load_model()
+        log.info("Built-in model loaded on demand in %.1fs", time.time() - t)
+        _state["gpu_used"] = time.time()
+
+
 def _synth_builtin(voice: dict, text: str, speed: float, seed: Optional[int], opts: Optional[dict] = None) -> tuple[np.ndarray, int]:
     """Runs on the single GPU thread. `opts` = per-request overrides (control, ambience, cfg, steps)."""
     opts = opts or {}
+    _ensure_model()
     model = _state["model"]
     _apply_lora(model, opts.get("lora") or voice.get("lora"))
     kwargs = dict(
@@ -321,31 +421,91 @@ def parse_script(text: str) -> list[tuple]:
     return merged
 
 
+_SENT_RE = re.compile(r"(?<=[।॥.!?…])\s+|\n+")
+_CLAUSE_RE = re.compile(r"(?<=[,;，、])\s+")
+
+
+def split_text(text: str, limit: int) -> list[str]:
+    """Cut long plain text at sentence ends into pieces of about `limit` characters (never mid-word)."""
+    text = text.strip()
+    if limit <= 0 or len(text) <= limit:
+        return [text]
+    units: list[str] = []
+    for sent in (x.strip() for x in _SENT_RE.split(text) if x.strip()):
+        if len(sent) > 2 * limit:  # one huge sentence: fall back to its clauses
+            units.extend(c.strip() for c in _CLAUSE_RE.split(sent) if c.strip())
+        else:
+            units.append(sent)
+    chunks: list[str] = []
+    cur = ""
+    for u in units:
+        if cur and len(cur) + 1 + len(u) > limit:
+            chunks.append(cur)
+            cur = u
+        else:
+            cur = f"{cur} {u}" if cur else u
+    if cur:
+        chunks.append(cur)
+    if len(chunks) > 1 and len(chunks[-1]) < 25:  # no tiny tail piece
+        chunks[-2] = f"{chunks[-2]} {chunks.pop()}"
+    return chunks or [text]
+
+
+def _run_jobs(voice: dict, jobs: list[tuple[str, dict]], speed: float, seed: Optional[int]) -> list[tuple[np.ndarray, int]]:
+    """Generate every (text, opts) piece. In parallel when the fast engine can batch them (never from the GPU thread:
+    pieces that fall back to the built-in model need that thread), otherwise one after another."""
+    parallel = len(jobs) > 1 and not threading.current_thread().name.startswith("gpu") and _nano_usable(voice, jobs[0][1])
+    if parallel:
+        futs = [_chunk_pool.submit(synth, voice, t, speed, seed, o) for t, o in jobs]
+        return [f.result() for f in futs]
+    return [synth(voice, t, speed, seed, o) for t, o in jobs]
+
+
 def synth_script(voice: dict, text: str, speed: float, seed: Optional[int], opts: Optional[dict] = None) -> tuple[np.ndarray, int]:
-    """Runs on the GPU thread. Falls back to a single synth() call for plain text."""
-    if not is_script(text):
-        return synth(voice, text, speed, seed, opts)
+    """Plain text: one synth() call (long text is cut into sentence groups, generated in parallel).
+    Script markup: every line / pause becomes its own piece, generated in parallel on the fast engine."""
     opts = dict(opts or {})
+    if not is_script(text):
+        chunks = split_text(text, CHUNK_CHARS)
+        if len(chunks) < 2:
+            return synth(voice, text, speed, seed, opts)
+        mix_ambience, amb_db = bool(opts.pop("ambience", False)), float(opts.get("ambience_db", -30.0))
+        results = _run_jobs(voice, [(c, dict(opts)) for c in chunks], speed, seed)
+        sr = results[0][1]
+        gap = np.zeros(int(sr * CHUNK_GAP_S), dtype=np.float32)
+        parts: list[np.ndarray] = []
+        for i, (w, _) in enumerate(results):
+            if i:
+                parts.append(gap)
+            parts.append(w)
+        out = np.concatenate(parts)
+        if mix_ambience:
+            out = mix_room_ambience(out, sr, amb_db)
+        return np.clip(out, -1.0, 1.0), sr
     items = parse_script(text)
     if sum(1 for i in items if i[0] == "say") > MAX_SEGMENTS:
         raise ValueError(f"Script has more than {MAX_SEGMENTS} spoken parts.")
     mix_ambience, amb_db = bool(opts.pop("ambience", False)), float(opts.get("ambience_db", -30.0))
     seg_seed = seed if seed is not None else voice.get("seed", 42)
-    pieces: list[np.ndarray] = []
-    sr = 0
+    jobs: list[tuple[str, dict]] = []
+    order: list[tuple] = []  # ("pause", seconds) | ("say", index into jobs)
     for it in items:
         if it[0] == "pause":
-            if sr:
-                pieces.append(np.zeros(int(sr * it[1]), dtype=np.float32))
+            order.append(it)
             continue
         _, style, chunk = it
         seg_opts = dict(opts)
         if style:
             seg_opts["control"] = style
-        wav, sr = synth(voice, chunk, speed, seg_seed, seg_opts)
-        pieces.append(wav)
-    if not sr:
+        order.append(("say", len(jobs)))
+        jobs.append((chunk, seg_opts))
+    if not jobs:
         raise ValueError("Script has nothing to say.")
+    results = _run_jobs(voice, jobs, speed, seg_seed)
+    sr = results[0][1]
+    pieces: list[np.ndarray] = []
+    for kind, val in order:
+        pieces.append(np.zeros(int(sr * val), dtype=np.float32) if kind == "pause" else results[val][0])
     out = np.concatenate(pieces)
     if mix_ambience:
         out = mix_room_ambience(out, sr, amb_db)
@@ -424,6 +584,26 @@ def _unload_model() -> None:
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def _idle_unload() -> None:
+    """GPU thread: drop the built-in model / Whisper when nothing has used them for a while and the fast engine is up."""
+    if _train_busy() or not _nano["ready"] or IDLE_UNLOAD_S <= 0:
+        return
+    if (_state["model"] is None and _state.get("asr") is None) or time.time() - _state.get("gpu_used", 0) < IDLE_UNLOAD_S:
+        return
+    _unload_model()
+    log.info("Built-in model idle for %.0fs - unloaded to free GPU memory", IDLE_UNLOAD_S)
+
+
+def _idle_watcher() -> None:
+    while True:
+        time.sleep(30)
+        try:
+            if _state["model"] is not None or _state.get("asr") is not None:
+                _gpu_pool.submit(_idle_unload).result()
+        except Exception:  # noqa: BLE001
+            log.exception("idle unload failed")
 
 
 # ----------------------------------------------------------------- fast engine (Nano-vLLM) process
@@ -558,12 +738,16 @@ def transcribe_path(path: str, language: Optional[str] = None) -> str:
         audio = audio.mean(axis=1)
     if sr != 16000:
         audio = librosa.resample(audio, orig_sr=sr, target_sr=16000)
+    _state["gpu_used"] = time.time()
     segs, _ = _get_asr().transcribe(audio, language=language or None, beam_size=5, condition_on_previous_text=False)
-    return " ".join(s.text.strip() for s in segs).strip()
+    text = " ".join(s.text.strip() for s in segs).strip()
+    _state["gpu_used"] = time.time()
+    return text
 
 
 def denoise_inplace(path: str) -> None:
     """Runs on the GPU thread. Replaces the file with a denoised, loudness-normalised copy (ZipEnhancer)."""
+    _ensure_model()
     den = getattr(_state["model"], "denoiser", None)
     if den is None:
         raise RuntimeError("Denoiser is not available on this server.")
@@ -610,7 +794,8 @@ def _train_thread(run: str, cfg_path: Path, log_path: Path, iters: int) -> None:
         _train["ended"] = time.time()
         _train["finishing_reload"] = True
         try:
-            _gpu_pool.submit(_load_model).result()
+            if not NANO_ENABLED:  # with the fast engine the built-in model just loads again when needed
+                _gpu_pool.submit(_load_model).result()
         except Exception:  # noqa: BLE001
             log.exception("model reload after training failed")
             _train["error"] = "Model reload failed - restart the server."
@@ -627,12 +812,18 @@ async def lifespan(_: FastAPI):
         raise SystemExit("Set GOONJ_API_KEYS (comma separated) before starting, e.g. GOONJ_API_KEYS=my-secret-key")
     _state["voices"] = load_voices()
     _state["loop"] = asyncio.get_running_loop()
-    await asyncio.get_running_loop().run_in_executor(_gpu_pool, _load_model)
-    first = next(iter(_state["voices"].values()))
-    t = time.time()
-    await asyncio.get_running_loop().run_in_executor(_gpu_pool, synth, first, "Namaste.", 1.0, 1)
-    log.info("Warm-up done in %.1fs. Voices: %s", time.time() - t, list(_state["voices"]))
-    _nano_start()
+    if NANO_ENABLED:
+        # fast engine serves normal requests; the built-in model stays out of GPU memory until something needs it
+        log.info("Fast engine enabled - built-in model loads on demand. Voices: %s", list(_state["voices"]))
+        _nano_start()
+        if IDLE_UNLOAD_S > 0:
+            threading.Thread(target=_idle_watcher, daemon=True, name="idle-watcher").start()
+    else:
+        await asyncio.get_running_loop().run_in_executor(_gpu_pool, _load_model)
+        first = next(iter(_state["voices"].values()))
+        t = time.time()
+        await asyncio.get_running_loop().run_in_executor(_gpu_pool, synth, first, "Namaste.", 1.0, 1)
+        log.info("Warm-up done in %.1fs. Voices: %s", time.time() - t, list(_state["voices"]))
     try:
         yield
     finally:
@@ -697,29 +888,59 @@ async def _run_tts_voice(voice: dict, voice_id: str, body: TTSRequest, output_fo
             raise _err(422, "empty_script", "The script has nothing to say.")
         if parts > MAX_SEGMENTS:
             raise _err(422, "script_too_long", f"Script has {parts} spoken parts; the limit is {MAX_SEGMENTS}. Split it into several requests.")
-    if _train_busy() or _state["model"] is None:
+    if _train_busy():
         raise _err(503, "training_in_progress", "The model is being fine-tuned right now; try again when training finishes.")
     if (body.lora or voice.get("lora")) and not adapter_path(body.lora or voice["lora"]):
         raise _err(422, "lora_not_found", "That LoRA adapter does not exist.")
+    speed = (body.voice_settings.speed if body.voice_settings and body.voice_settings.speed else 1.0)
+    vs = body.voice_settings
+    opts = (
+        {
+            "control": vs.control, "ambience": vs.ambience, "ambience_db": vs.ambience_db,
+            "cfg_value": vs.cfg_value, "inference_timesteps": vs.inference_timesteps,
+            "lora": body.lora,
+        }
+        if vs else {"lora": body.lora}
+    )
+    rid = uuid.uuid4().hex[:16]
+    t0 = time.time()
+    key = None if voice_id == "preview" else _cache_key(voice, text, float(speed), body.seed, opts, output_format)
+    leader: Optional["asyncio.Future"] = None
+    if key:
+        hit = await asyncio.to_thread(_cache_get, key)
+        if hit is None and key in _inflight:  # the identical request is already being generated: share its result
+            shared = await asyncio.shield(_inflight[key])
+            hit = shared if shared else await asyncio.to_thread(_cache_get, key)
+        if hit:
+            audio, mime, audio_sec = hit
+            _req_meta[rid] = {"chars": len(text), "audio_sec": audio_sec}
+            log.info("req=%s voice=%s chars=%d audio=%.1fs total=%.2fs (cached)", rid, voice_id, len(text), audio_sec, time.time() - t0)
+            return audio, mime, rid
+        leader = asyncio.get_running_loop().create_future()
+        _inflight[key] = leader
+    try:
+        audio, mime, audio_sec = await _generate_tts(voice, voice_id, text, float(speed), body.seed, opts, output_format, rid, t0)
+    except BaseException:
+        if leader is not None:
+            leader.set_result(None)
+        raise
+    finally:
+        if key:
+            _inflight.pop(key, None)
+    if leader is not None:
+        leader.set_result((audio, mime, audio_sec))
+        asyncio.get_running_loop().run_in_executor(None, _cache_put, key, audio, mime, audio_sec)
+    return audio, mime, rid
+
+
+async def _generate_tts(voice: dict, voice_id: str, text: str, speed: float, seed: Optional[int], opts: dict, output_format: str, rid: str, t0: float) -> tuple[bytes, str, float]:
     if _state["pending"] >= MAX_QUEUE:
         raise _err(429, "too_many_concurrent_requests", "Server queue is full, retry shortly.")
-    speed = (body.voice_settings.speed if body.voice_settings and body.voice_settings.speed else 1.0)
-    rid = uuid.uuid4().hex[:16]
     _state["pending"] += 1
-    t0 = time.time()
     try:
         loop = asyncio.get_running_loop()
-        vs = body.voice_settings
-        opts = (
-            {
-                "control": vs.control, "ambience": vs.ambience, "ambience_db": vs.ambience_db,
-                "cfg_value": vs.cfg_value, "inference_timesteps": vs.inference_timesteps,
-                "lora": body.lora,
-            }
-            if vs else {"lora": body.lora}
-        )
         pool = _nano_pool if _nano_usable(voice, opts) else _gpu_pool
-        wav, sr = await loop.run_in_executor(pool, synth_script, voice, text, float(speed), body.seed, opts)
+        wav, sr = await loop.run_in_executor(pool, synth_script, voice, text, speed, seed, opts)
         audio, mime = await asyncio.to_thread(encode_audio, wav, sr, output_format)
     except HTTPException:
         raise
@@ -730,7 +951,7 @@ async def _run_tts_voice(voice: dict, voice_id: str, body: TTSRequest, output_fo
         _state["pending"] -= 1
     _req_meta[rid] = {"chars": len(text), "audio_sec": len(wav) / sr}
     log.info("req=%s voice=%s chars=%d audio=%.1fs total=%.1fs", rid, voice_id, len(text), len(wav) / sr, time.time() - t0)
-    return audio, mime, rid
+    return audio, mime, len(wav) / sr
 
 
 @app.post("/v1/text-to-speech/{voice_id}")
@@ -963,7 +1184,7 @@ async def _read_reference(files: List[UploadFile]) -> np.ndarray:
 
 
 async def _denoise_file(path: str) -> None:
-    if _train_busy() or _state["model"] is None:
+    if _train_busy():
         raise _err(503, "training_in_progress", "The model is being fine-tuned right now; try again when training finishes.")
     try:
         await asyncio.get_running_loop().run_in_executor(_gpu_pool, denoise_inplace, path)
@@ -984,7 +1205,7 @@ async def transcribe_voice(
     files = [f for f in files if f.filename]
     if not files:
         raise _err(422, "missing_input", "Upload an audio file.")
-    if _train_busy() or _state["model"] is None:
+    if _train_busy():
         raise _err(503, "training_in_progress", "The model is being fine-tuned right now; try again when training finishes.")
     wav = await _read_reference(files)
     if len(wav) == 0:
@@ -1162,7 +1383,7 @@ def _train_public() -> dict:
     d = {k: v for k, v in _train.items() if k not in ("proc", "stop_requested")}
     d["busy"] = _train_busy()
     d["reloading"] = bool(_train.get("finishing_reload"))
-    d["model_loaded"] = _state["model"] is not None
+    d["model_loaded"] = _state["model"] is not None or bool(_nano["ready"])
     lp = d.get("log_path")
     tail, last_step = [], None
     if lp and Path(lp).exists():
@@ -1315,7 +1536,7 @@ async def loras(xi_api_key: Optional[str] = Header(None), authorization: Optiona
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "model_loaded": _state["model"] is not None, "pending": _state["pending"], "max_queue": MAX_QUEUE, "training": _train_busy(), "fast_engine": {"enabled": NANO_ENABLED, "ready": bool(_nano["ready"])}}
+    return {"status": "ok", "model_loaded": _state["model"] is not None or bool(_nano["ready"]), "builtin_loaded": _state["model"] is not None, "pending": _state["pending"], "max_queue": MAX_QUEUE, "training": _train_busy(), "fast_engine": {"enabled": NANO_ENABLED, "ready": bool(_nano["ready"])}}
 
 
 if __name__ == "__main__":

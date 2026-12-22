@@ -70,7 +70,14 @@ scripts/setup_nano.sh          # creates /root/nanovllm_trial/.venv (override wi
   Set `GOONJ_NANO_PY=/path/to/python` for another location, or `GOONJ_NANO=0` to switch it off.
 - Used for normal generation (design, clone, ultimate clone, styles, script mode). **Falls back to the built-in model** for LoRA voices,
   while training runs, and if the engine ever crashes (it restarts itself). Denoise and Transcribe always use the built-in side.
-- GPU memory: about 9 GB for the engine on top of the ~9 GB built-in model (+~2 GB when Whisper is loaded). On a smaller GPU lower
-  `GOONJ_NANO_GPU_UTIL` (default 0.38) or set `GOONJ_NANO=0`.
+- GPU memory: about 8 GB for the engine. While it is up the ~9 GB built-in model is **not kept loaded**: it loads on demand
+  (LoRA voice, fallback, Denoise; first load after a restart can take ~90 s, later ones ~20 s) and is dropped again after
+  `GOONJ_IDLE_UNLOAD_S` idle seconds (default 600; 0 = keep it). Whisper (~2 GB) is dropped with it. On a smaller GPU lower
+  `GOONJ_NANO_GPU_UTIL` (default 0.38) or set `GOONJ_NANO=0` (then the built-in model loads at start as before).
+- **Long text is cut into pieces** at sentence ends (about `GOONJ_CHUNK_CHARS`=160 characters; 0 = off) and the pieces are generated
+  in parallel; script lines are generated in parallel too. A single very long generation tends to drop or truncate words, pieces don't.
+- **Result cache**: the finished audio is kept in `usage/cache/` (`GOONJ_CACHE_MB`, default 512, 0 = off; `GOONJ_CACHE_DIR`).
+  The same voice + text + settings + format is answered instantly, and identical requests arriving together share one generation.
+  Requests with room ambience (random every time) and previews are never cached. Cached answers still count in usage.
 - Training stops the engine first and starts it again afterwards, like the built-in model.
 - Per-request `inference_timesteps` is fixed at engine start (`GOONJ_NANO_TIMESTEPS`, default 10) and `normalize` is not applied on this path.
