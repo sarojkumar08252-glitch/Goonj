@@ -6,14 +6,14 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Field } from "@/components/field"
-import { api, API_PUBLIC } from "@/lib/api"
+import { api, API_PUBLIC, fmtTime } from "@/lib/api"
 
 type Created = { api_key: string; key_id: string; name: string; email: string; note: string }
-type Totals = { requests: number; fulfilled: number; characters: number; audio_seconds: number; last_request: string | null }
+type Totals = { requests: number; fulfilled: number; characters: number; audio_seconds: number; last_request: string | null; last_epoch: number | null }
 type Mine = {
   key_id: string | null; name: string; email: string | null
   windows: Record<"24h" | "7d" | "all", Totals>
-  recent: { time: string; endpoint: string; voice_id: string | null; status: number; chars: number; audio_sec: number; latency_s: number }[]
+  recent: { epoch: number; time: string; endpoint: string; voice_id: string | null; status: number; chars: number; audio_sec: number; latency_s: number }[]
 }
 const STORE = "goonj_my_key"
 const n = (v: number) => v.toLocaleString()
@@ -145,7 +145,7 @@ export default function KeysPage() {
                         <TableCell className="text-right tabular-nums">{n(w.fulfilled)}</TableCell>
                         <TableCell className="text-right tabular-nums">{n(w.characters)}</TableCell>
                         <TableCell className="text-right tabular-nums">{(w.audio_seconds / 60).toFixed(1)} min</TableCell>
-                        <TableCell className="text-right text-xs text-muted-foreground">{w.last_request ?? "—"}</TableCell>
+                        <TableCell className="text-right text-xs text-muted-foreground">{fmtTime(w.last_epoch)}</TableCell>
                       </TableRow>
                     )
                   })}
@@ -157,7 +157,7 @@ export default function KeysPage() {
                   <TableBody>
                     {mine.recent.map((r, i) => (
                       <TableRow key={i}>
-                        <TableCell className="text-xs">{r.time}</TableCell><TableCell className="text-xs">{r.voice_id ?? "preview"}</TableCell>
+                        <TableCell className="text-xs">{fmtTime(r.epoch)}</TableCell><TableCell className="text-xs">{r.voice_id ?? "preview"}</TableCell>
                         <TableCell className={`text-right tabular-nums ${r.status >= 400 ? "text-red-600" : "text-emerald-700"}`}>{r.status}</TableCell>
                         <TableCell className="text-right tabular-nums">{n(r.chars)}</TableCell><TableCell className="text-right tabular-nums">{r.audio_sec}s</TableCell>
                         <TableCell className="text-right tabular-nums">{r.latency_s}s</TableCell>

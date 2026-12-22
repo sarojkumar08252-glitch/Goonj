@@ -1192,7 +1192,7 @@ def _usage_totals(label: str, since: float = 0.0) -> dict:
             f"FROM requests WHERE key_label=? AND ts>=? AND {_TTS_WHERE}", (label, since),
         ).fetchone()
     return {"requests": r[0], "fulfilled": int(r[1]), "characters": int(r[2]), "audio_seconds": round(float(r[3]), 1),
-            "last_request": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r[4])) if r[4] else None}
+            "last_request": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r[4])) if r[4] else None, "last_epoch": r[4]}
 
 
 @app.post("/account/keys")
@@ -1246,7 +1246,7 @@ async def my_usage(xi_api_key: Optional[str] = Header(None), authorization: Opti
     return {
         "key_id": row["id"], "name": row["name"], "email": row["email"],
         "windows": {"24h": _usage_totals(row["label"], now - 86400), "7d": _usage_totals(row["label"], now - 7 * 86400), "all": _usage_totals(row["label"])},
-        "recent": [{"time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r[0])), "endpoint": r[1], "voice_id": r[2], "status": r[3],
+        "recent": [{"epoch": r[0], "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r[0])), "endpoint": r[1], "voice_id": r[2], "status": r[3],
                     "chars": r[4], "audio_sec": round(r[5] or 0, 1), "latency_s": round(r[6], 2)} for r in recent],
     }
 
@@ -1284,7 +1284,7 @@ async def admin_keys(x_admin_key: Optional[str] = Header(None)):
     out = []
     for kid, name, email, prefix, created, revoked, ip in rows:
         out.append({"key_id": kid, "name": name, "email": email, "prefix": prefix, "label": f"{name} ({kid})", "ip": ip,
-                    "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(created)), "revoked": revoked is not None,
+                    "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(created)), "created_epoch": created, "revoked": revoked is not None,
                     **_usage_totals(f"{name} ({kid})")})
     return {"signup_enabled": SIGNUP_ENABLED, "keys": out}
 
@@ -1342,6 +1342,7 @@ async def admin_usage(window: str = Query("24h"), x_admin_key: Optional[str] = H
                 "latency_avg_s": round(sum(l) / len(l), 2) if l else None,
                 "latency_p95_s": round(l[int(len(l) * 0.95) - 1 if len(l) > 1 else 0], 2) if l else None,
                 "last_request": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(last)),
+                "last_epoch": last,
             }
         )
     out.sort(key=lambda r: -r["requests"])
@@ -1365,7 +1366,7 @@ async def admin_timeline(window: str = Query("24h"), bucket: str = Query("hour")
     with _db_lock:
         rows = _db.execute(q, args).fetchall()
     return [
-        {"time": time.strftime("%Y-%m-%d %H:%M", time.localtime(b)), "key": k, "requests": n, "fulfilled": ok or 0}
+        {"epoch": b, "time": time.strftime("%Y-%m-%d %H:%M", time.localtime(b)), "key": k, "requests": n, "fulfilled": ok or 0}
         for b, k, n, ok in rows
     ]
 
@@ -1386,7 +1387,7 @@ async def admin_recent(limit: int = Query(50, ge=1, le=500), key: Optional[str] 
     with _db_lock:
         rows = _db.execute(q, args).fetchall()
     cols = ["ts", "key", "method", "endpoint", "voice_id", "status", "chars", "audio_sec", "latency_s", "ip", "error"]
-    return [{**dict(zip(cols, (time.strftime("%H:%M:%S", time.localtime(r[0])), *r[1:]))), "date": time.strftime("%Y-%m-%d", time.localtime(r[0]))} for r in rows]
+    return [{**dict(zip(cols, (time.strftime("%H:%M:%S", time.localtime(r[0])), *r[1:]))), "date": time.strftime("%Y-%m-%d", time.localtime(r[0])), "epoch": r[0]} for r in rows]
 
 
 _TS_LINE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")

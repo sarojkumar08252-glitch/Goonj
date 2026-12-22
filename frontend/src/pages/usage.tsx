@@ -6,20 +6,20 @@ import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { api } from "@/lib/api"
+import { api, fmtTime } from "@/lib/api"
 
 type KeyRow = {
   key: string; requests: number; fulfilled: number; rejected_429: number; client_errors_4xx: number
   server_errors_5xx: number; success_rate: number | null; characters: number; audio_seconds: number
-  latency_avg_s: number | null; latency_p95_s: number | null; last_request: string
+  latency_avg_s: number | null; latency_p95_s: number | null; last_request: string; last_epoch: number
 }
 type Usage = { window: string; in_flight_now: number; max_queue: number; keys: KeyRow[] }
 type Owner = {
   key_id: string; name: string; email: string; prefix: string; created: string; revoked: boolean
-  requests: number; fulfilled: number; characters: number; audio_seconds: number; last_request: string | null
+  requests: number; fulfilled: number; characters: number; audio_seconds: number; last_request: string | null; last_epoch: number | null; created_epoch: number
 }
-type Recent = { error: string | null; date: string; ts: string; key: string; endpoint: string; voice_id: string | null; status: number; chars: number; audio_sec: number; latency_s: number }
-type Point = { time: string; key: string; requests: number; fulfilled: number }
+type Recent = { epoch: number; error: string | null; date: string; ts: string; key: string; endpoint: string; voice_id: string | null; status: number; chars: number; audio_sec: number; latency_s: number }
+type Point = { epoch: number; time: string; key: string; requests: number; fulfilled: number }
 
 const WINDOWS = [
   { value: "1h", label: "Last hour" }, { value: "24h", label: "Last 24 hours" },
@@ -140,11 +140,11 @@ export default function UsagePage() {
   const chars = rows.reduce((s, r) => s + r.characters, 0)
 
   // timeline: sum per time bucket
-  const buckets = new Map<string, { req: number; ok: number }>()
+  const buckets = new Map<number, { req: number; ok: number }>()
   for (const p of points) {
-    const b = buckets.get(p.time) ?? { req: 0, ok: 0 }
+    const b = buckets.get(p.epoch) ?? { req: 0, ok: 0 }
     b.req += p.requests; b.ok += p.fulfilled
-    buckets.set(p.time, b)
+    buckets.set(p.epoch, b)
   }
   const series = [...buckets.entries()]
   const peak = Math.max(1, ...series.map(([, v]) => v.req))
@@ -188,7 +188,7 @@ export default function UsagePage() {
           ) : (
             <div className="flex h-40 items-end justify-start gap-1.5">
               {series.map(([t, v]) => (
-                <div key={t} className="group relative flex h-full max-w-14 min-w-2 flex-1 flex-col justify-end" title={`${t}: ${v.ok}/${v.req} fulfilled`}>
+                <div key={t} className="group relative flex h-full max-w-14 min-w-2 flex-1 flex-col justify-end" title={`${fmtTime(t)}: ${v.ok}/${v.req} fulfilled`}>
                   <div className="w-full rounded-t bg-black/15" style={{ height: `${(v.req / peak) * 100}%` }}>
                     <div className="w-full rounded-t bg-black" style={{ height: `${v.req ? (v.ok / v.req) * 100 : 0}%` }} />
                   </div>
@@ -219,11 +219,11 @@ export default function UsagePage() {
                   <TableCell className="font-medium">{o.name}</TableCell>
                   <TableCell className="text-xs">{o.email}</TableCell>
                   <TableCell className="font-mono text-xs">{o.prefix}… <span className="text-muted-foreground">({o.key_id})</span></TableCell>
-                  <TableCell className="text-xs text-muted-foreground">{o.created}</TableCell>
+                  <TableCell className="text-xs text-muted-foreground">{fmtTime(o.created_epoch)}</TableCell>
                   <TableCell className="text-right tabular-nums">{n(o.requests)}</TableCell>
                   <TableCell className="text-right tabular-nums">{n(o.characters)}</TableCell>
                   <TableCell className="text-right tabular-nums">{(o.audio_seconds / 60).toFixed(1)} min</TableCell>
-                  <TableCell className="text-right text-xs text-muted-foreground">{o.last_request ?? "—"}</TableCell>
+                  <TableCell className="text-right text-xs text-muted-foreground">{fmtTime(o.last_epoch)}</TableCell>
                   <TableCell className="text-right">
                     <Button variant="ghost" size="sm" className="rounded-full" onClick={() => void setRevoked(o.key_id, !o.revoked)}>{o.revoked ? "Restore" : "Revoke"}</Button>
                   </TableCell>
@@ -255,7 +255,7 @@ export default function UsagePage() {
             <TableBody>
               {recent.map((r, i) => (
                 <TableRow key={i}>
-                  <TableCell className="text-xs whitespace-nowrap">{r.date} {r.ts}</TableCell>
+                  <TableCell className="text-xs whitespace-nowrap">{fmtTime(r.epoch)}</TableCell>
                   {!user && <TableCell className="text-xs">{r.key}</TableCell>}
                   <TableCell className="font-mono text-xs">{r.endpoint.replace("/v1/", "")}</TableCell>
                   <TableCell className="text-xs">{r.voice_id ?? "—"}</TableCell>
@@ -276,7 +276,7 @@ export default function UsagePage() {
         <CardHeader>
           <CardTitle>Server log</CardTitle>
           <CardDescription className="flex flex-wrap items-center gap-3">
-            <span>Newest at the bottom. Saved in usage/server.log, so it survives restarts.</span>
+            <span>Newest at the bottom. Saved in usage/server.log, so it survives restarts. Times in the log are server time (UTC).</span>
             <Select items={[{ value: "all", label: "Everything" }, { value: "warn", label: "Warnings & errors only" }]} value={logLevel} onValueChange={(v) => setLogLevel(v as string)}>
               <SelectTrigger className="h-8 w-52 rounded-full px-3 text-xs"><SelectValue /></SelectTrigger>
               <SelectContent>
@@ -321,7 +321,7 @@ export default function UsagePage() {
                   <TableCell className="text-right tabular-nums">{r.audio_seconds}s</TableCell>
                   <TableCell className="text-right tabular-nums">{r.latency_avg_s ?? "—"}</TableCell>
                   <TableCell className="text-right tabular-nums">{r.latency_p95_s ?? "—"}</TableCell>
-                  <TableCell className="text-right text-xs text-muted-foreground">{r.last_request}</TableCell>
+                  <TableCell className="text-right text-xs text-muted-foreground">{fmtTime(r.last_epoch)}</TableCell>
                 </TableRow>
               ))}
               {rows.length === 0 && (
