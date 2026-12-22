@@ -48,7 +48,7 @@ const FORMATS = "mp3_44100_128 (default), mp3_*, pcm_16000, pcm_24000, pcm_44100
 export default function ApiDocs() {
   const gen = `curl -X POST "${API_PUBLIC}/v1/text-to-speech/VOICE_ID?output_format=mp3_44100_128" \\
   -H "xi-api-key: YOUR_API_KEY" -H "content-type: application/json" \\
-  -d '{"text": "Namaste, aap kaise hain?", "seed": 42, "voice_settings": {"speed": 1.0, "cfg_value": 2.0}}' \\
+  -d '{"text": "Namaste, aap kaise hain?", "seed": 42, "voice_settings": {"speed": 1.0, "cfg_value": 1.5}}' \\
   --output out.mp3`
   const genPy = `import requests
 
@@ -56,14 +56,14 @@ r = requests.post(
     "${API_PUBLIC}/v1/text-to-speech/VOICE_ID",
     params={"output_format": "mp3_44100_128"},
     headers={"xi-api-key": "YOUR_API_KEY"},
-    json={"text": "Namaste, aap kaise hain?", "seed": 42, "voice_settings": {"speed": 1.0, "cfg_value": 2.0}},
+    json={"text": "Namaste, aap kaise hain?", "seed": 42, "voice_settings": {"speed": 1.0, "cfg_value": 1.5}},
 )
 r.raise_for_status()
 open("out.mp3", "wb").write(r.content)`
   const genJs = `const res = await fetch("${API_PUBLIC}/v1/text-to-speech/VOICE_ID?output_format=mp3_44100_128", {
   method: "POST",
   headers: { "xi-api-key": "YOUR_API_KEY", "content-type": "application/json" },
-  body: JSON.stringify({ text: "Namaste, aap kaise hain?", seed: 42, voice_settings: { speed: 1.0, cfg_value: 2.0 } }),
+  body: JSON.stringify({ text: "Namaste, aap kaise hain?", seed: 42, voice_settings: { speed: 1.0, cfg_value: 1.5 } }),
 });
 const audio = await res.blob();`
   const clone = `# Clone: upload a recording once, get a voice_id

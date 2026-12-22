@@ -89,6 +89,7 @@ MAX_REF_SECONDS = 30
 LORA_DIR = Path(os.environ.get("GOONJ_LORA_DIR", ROOT / "lora"))  # lora/runs/<run>/{data,checkpoints,train.log}
 # One fixed LoRA shape for training AND serving, so any adapter can be hot-swapped onto the loaded model.
 LORA_CFG = {"enable_lm": True, "enable_dit": True, "enable_proj": False, "r": 32, "alpha": 32, "dropout": 0.0}
+DEFAULT_CFG = float(os.environ.get("GOONJ_DEFAULT_CFG", "1.5"))  # guidance strength when neither the request nor the voice sets one
 ASR_MODEL = os.environ.get("GOONJ_ASR_MODEL", "large-v3")
 # Fast engine (Nano-vLLM-VoxCPM): runs as a child process in its own virtualenv (needs torch >= 2.7) and batches
 # many requests on the GPU at once. If it is missing or fails, requests silently fall back to the model below.
@@ -253,7 +254,7 @@ def _cache_key(voice: dict, text: str, speed: float, seed: Optional[int], opts: 
         if d is None:
             return None
         stats.append([lora, max(f.stat().st_mtime_ns for f in d.iterdir() if f.is_file())])
-    blob = json.dumps([voice, stats, text, round(float(speed), 4), seed, {k: v for k, v in opts.items() if v is not None}, fmt], sort_keys=True, default=str, ensure_ascii=False)
+    blob = json.dumps([voice, stats, DEFAULT_CFG, text, round(float(speed), 4), seed, {k: v for k, v in opts.items() if v is not None}, fmt], sort_keys=True, default=str, ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
@@ -350,7 +351,7 @@ def _synth_nano(voice: dict, text: str, speed: float, seed: Optional[int], opts:
     payload: dict = {
         "text": text,
         "seed": int(seed if seed is not None else voice.get("seed", 42)),
-        "cfg_value": float(opts.get("cfg_value") or voice.get("cfg_value", 2.0)),
+        "cfg_value": float(opts.get("cfg_value") or voice.get("cfg_value", DEFAULT_CFG)),
     }
     if voice.get("reference_wav"):
         payload["ref_path"] = voice["reference_wav"]
@@ -391,7 +392,7 @@ def _synth_builtin(voice: dict, text: str, speed: float, seed: Optional[int], op
     _apply_lora(model, opts.get("lora") or voice.get("lora"))
     kwargs = dict(
         text=text,
-        cfg_value=float(opts.get("cfg_value") or voice.get("cfg_value", 2.0)),
+        cfg_value=float(opts.get("cfg_value") or voice.get("cfg_value", DEFAULT_CFG)),
         inference_timesteps=int(opts.get("inference_timesteps") or voice.get("inference_timesteps", 10)),
         normalize=bool(voice.get("normalize", False)),
         denoise=False,
@@ -1452,7 +1453,7 @@ async def preview_voice(
     control: Optional[str] = Form(None),
     prompt_text: Optional[str] = Form(None),
     seed: Optional[int] = Form(None),
-    cfg_value: Optional[float] = Form(None, ge=1.0, le=3.0),   # guidance strength (default 2.0)
+    cfg_value: Optional[float] = Form(None, ge=1.0, le=3.0),   # guidance strength (default 1.5)
     speed: float = Form(1.0),
     ambience: bool = Form(False),
     ambience_db: float = Form(-30.0),
@@ -1543,7 +1544,7 @@ async def add_voice(
         "seed": seed if seed is not None else 42,
         "lora": lora or None,
         "denoised": bool(denoise and parts),
-        "cfg_value": cfg_value if cfg_value is not None else 2.0,
+        "cfg_value": cfg_value if cfg_value is not None else DEFAULT_CFG,
         "inference_timesteps": 10,
         "created": int(time.time()),
         **({} if caller["full"] else {"owner": caller["id"]}),   # self-service keys own what they create

@@ -33,7 +33,7 @@ export function CreateVoiceDialog({
   const [seed, setSeed] = useState(42)
   const [randomSeed, setRandomSeed] = useState(false)
   const [lastSeed, setLastSeed] = useState<number | null>(null)  // seed of the take you last heard (when Random is on)
-  const [cfg, setCfg] = useState(2.0)
+  const [cfg, setCfg] = useState(1.5)
   const taRef = useRef<HTMLTextAreaElement>(null)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [previewing, setPreviewing] = useState(false)

@@ -31,7 +31,7 @@ export default function Studio() {
   const [ambience, setAmbience] = useState(false)
   const [ambienceDb, setAmbienceDb] = useState(-30)
   const [fadeOut, setFadeOut] = useState(0)
-  const [cfg, setCfg] = useState(2.0)
+  const [cfg, setCfg] = useState(1.5)
   const [steps, setSteps] = useState(10)
   const [randomSeed, setRandomSeed] = useState(false)
   const [seed, setSeed] = useState(42)
@@ -75,7 +75,7 @@ export default function Studio() {
     if (style.trim()) vs.control = style.trim()
     if (ambience) { vs.ambience = true; vs.ambience_db = ambienceDb }
     if (fadeOut > 0) vs.fade_out = fadeOut
-    if (cfg !== 2.0) vs.cfg_value = cfg
+    if (cfg !== 1.5) vs.cfg_value = cfg
     if (steps !== 10) vs.inference_timesteps = steps
     const body: Record<string, unknown> = { text, voice_settings: vs, seed: randomSeed ? Math.floor(Math.random() * 2 ** 32) : seed }
     setBusy(true)

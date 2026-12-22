@@ -39,7 +39,7 @@ class GenReq(BaseModel):
     ref_path: Optional[str] = None       # reference recording (voice cloning)
     prompt_text: Optional[str] = None    # transcript of ref_path -> "ultimate" cloning
     seed: Optional[int] = None
-    cfg_value: float = 2.0
+    cfg_value: float = 1.5
     temperature: float = 1.0
 
 

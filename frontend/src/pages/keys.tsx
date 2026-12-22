@@ -102,8 +102,8 @@ export default function KeysPage() {
                 <div className="font-medium">1. Get voice IDs (you see the sample voices and the ones you create):</div>
                 <pre className="overflow-x-auto rounded-xl bg-white p-3">{`curl ${API_PUBLIC}/v1/voices -H "xi-api-key: ${created.api_key}"`}</pre>
                 <div className="font-medium">2. Generate speech with a voice_id:</div>
-                <pre className="overflow-x-auto rounded-xl bg-white p-3">{`curl -X POST ${API_PUBLIC}/v1/text-to-speech/demo_voice \\\n  -H "xi-api-key: ${created.api_key}" -H "content-type: application/json" \\\n  -d '{"text":"Namaste, aap kaise hain?","seed":42,"voice_settings":{"cfg_value":2.0}}' -o out.mp3`}</pre>
-                <div className="text-muted-foreground"><code>cfg_value</code> 1.0–3.0 (default 2.0) and <code>seed</code> are optional.</div>
+                <pre className="overflow-x-auto rounded-xl bg-white p-3">{`curl -X POST ${API_PUBLIC}/v1/text-to-speech/demo_voice \\\n  -H "xi-api-key: ${created.api_key}" -H "content-type: application/json" \\\n  -d '{"text":"Namaste, aap kaise hain?","seed":42,"voice_settings":{"cfg_value":1.5}}' -o out.mp3`}</pre>
+                <div className="text-muted-foreground"><code>cfg_value</code> 1.0–3.0 (default 1.5) and <code>seed</code> are optional.</div>
                 <div className="text-muted-foreground">To use your own voice, create one on the Voices page or with <code>POST /v1/voices/add</code>; its voice_id is returned.</div>
               </div>
             </div>
