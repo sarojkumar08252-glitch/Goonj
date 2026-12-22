@@ -1349,20 +1349,20 @@ async def admin_timeline(window: str = Query("24h"), bucket: str = Query("hour")
 
 
 @app.get("/admin/recent")
-async def admin_recent(limit: int = Query(50, ge=1, le=500), key: Optional[str] = None,
+async def admin_recent(limit: int = Query(50, ge=1, le=500), key: Optional[str] = None, window: str = Query("all"),
                        x_admin_key: Optional[str] = Header(None)):
     check_admin(x_admin_key)
-    q = "SELECT ts,key_label,method,endpoint,voice_id,status,chars,audio_sec,latency,ip FROM requests"
-    args: list = []
+    q = "SELECT ts,key_label,method,endpoint,voice_id,status,chars,audio_sec,latency,ip FROM requests WHERE ts>=?"
+    args: list = [_since(window)]
     if key:
-        q += " WHERE key_label=?"
+        q += " AND key_label=?"
         args.append(key)
     q += " ORDER BY ts DESC LIMIT ?"
     args.append(limit)
     with _db_lock:
         rows = _db.execute(q, args).fetchall()
     cols = ["ts", "key", "method", "endpoint", "voice_id", "status", "chars", "audio_sec", "latency_s", "ip"]
-    return [dict(zip(cols, (time.strftime("%H:%M:%S", time.localtime(r[0])), *r[1:]))) for r in rows]
+    return [{**dict(zip(cols, (time.strftime("%H:%M:%S", time.localtime(r[0])), *r[1:]))), "date": time.strftime("%Y-%m-%d", time.localtime(r[0]))} for r in rows]
 
 
 _DASH = """<!doctype html><meta charset=utf-8><title>Goonj usage</title>

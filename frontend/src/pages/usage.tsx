@@ -18,6 +18,7 @@ type Owner = {
   key_id: string; name: string; email: string; prefix: string; created: string; revoked: boolean
   requests: number; fulfilled: number; characters: number; audio_seconds: number; last_request: string | null
 }
+type Recent = { date: string; ts: string; key: string; endpoint: string; voice_id: string | null; status: number; chars: number; audio_sec: number; latency_s: number }
 type Point = { time: string; key: string; requests: number; fulfilled: number }
 
 const WINDOWS = [
@@ -46,6 +47,8 @@ export default function UsagePage() {
   const [data, setData] = useState<Usage | null>(null)
   const [points, setPoints] = useState<Point[]>([])
   const [owners, setOwners] = useState<Owner[]>([])
+  const [recent, setRecent] = useState<Recent[]>([])
+  const [user, setUser] = useState("")   // "" = all users, else a key label ("Name (id)")
   const [signup, setSignup] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -56,19 +59,21 @@ export default function UsagePage() {
     try {
       const headers = { "x-admin-key": adminKey }
       const bucket = win === "1h" ? "minute" : win === "24h" ? "hour" : "day"
-      const [u, t, o] = await Promise.all([
+      const k = user ? `&key=${encodeURIComponent(user)}` : ""
+      const [u, t, o, rc] = await Promise.all([
         api<Usage>(`/admin/usage?window=${win}`, { headers }),
-        api<Point[]>(`/admin/usage/timeline?window=${win}&bucket=${bucket}`, { headers }),
+        api<Point[]>(`/admin/usage/timeline?window=${win}&bucket=${bucket}${k}`, { headers }),
         api<{ signup_enabled: boolean; keys: Owner[] }>("/admin/keys", { headers }),
+        api<Recent[]>(`/admin/recent?limit=50&window=${win}${k}`, { headers }),
       ])
-      setData(u); setPoints(t); setOwners(o.keys); setSignup(o.signup_enabled); setError(null)
+      setData(u); setPoints(t); setRecent(rc); setOwners(o.keys); setSignup(o.signup_enabled); setError(null)
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not load usage")
       setData(null)
     } finally {
       setLoading(false)
     }
-  }, [adminKey, win])
+  }, [adminKey, win, user])
 
   useEffect(() => { void load() }, [load])
   useEffect(() => {
@@ -111,7 +116,13 @@ export default function UsagePage() {
     )
   }
 
-  const rows = data?.keys ?? []
+  const allRows = data?.keys ?? []
+  const rows = user ? allRows.filter((r) => r.key === user) : allRows
+  // user filter options: everyone who made requests in this window + every self-service key owner
+  const who = new Map<string, string>()
+  for (const r of allRows) who.set(r.key, r.key)
+  for (const o of owners) who.set(`${o.name} (${o.key_id})`, `${o.name} · ${o.email}${o.revoked ? " (revoked)" : ""}`)
+  const userItems = [{ value: "", label: "All users" }, ...[...who.entries()].map(([value, label]) => ({ value, label }))]
   const total = rows.reduce((s, r) => s + r.requests, 0)
   const ok = rows.reduce((s, r) => s + r.fulfilled, 0)
   const audio = rows.reduce((s, r) => s + r.audio_seconds, 0)
@@ -133,6 +144,10 @@ export default function UsagePage() {
         <Select items={WINDOWS} value={win} onValueChange={(v) => setWin(v as string)}>
           <SelectTrigger className="h-10 w-48 rounded-full px-4"><SelectValue /></SelectTrigger>
           <SelectContent>{WINDOWS.map((w) => <SelectItem key={w.value} value={w.value}>{w.label}</SelectItem>)}</SelectContent>
+        </Select>
+        <Select items={userItems} value={user} onValueChange={(v) => setUser(v as string)}>
+          <SelectTrigger className="h-10 w-64 rounded-full px-4"><SelectValue /></SelectTrigger>
+          <SelectContent>{userItems.map((w) => <SelectItem key={w.value || "all"} value={w.value}>{w.label}</SelectItem>)}</SelectContent>
         </Select>
         <Button variant="outline" className="rounded-full" onClick={() => void load()}>
           {loading ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />} Refresh
@@ -203,6 +218,39 @@ export default function UsagePage() {
                 </TableRow>
               ))}
               {owners.length === 0 && <TableRow><TableCell colSpan={9} className="py-8 text-center text-muted-foreground">No self-service keys yet.</TableCell></TableRow>}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Recent requests{user ? ` — ${who.get(user) ?? user}` : ""}</CardTitle>
+          <CardDescription>Latest 50 in this window{user ? " from the selected user only" : ""}. Choose a user at the top to filter.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Time</TableHead>{!user && <TableHead>User</TableHead>}<TableHead>Endpoint</TableHead><TableHead>Voice</TableHead>
+                <TableHead className="text-right">Status</TableHead><TableHead className="text-right">Chars</TableHead>
+                <TableHead className="text-right">Audio</TableHead><TableHead className="text-right">Time taken</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {recent.map((r, i) => (
+                <TableRow key={i}>
+                  <TableCell className="text-xs whitespace-nowrap">{r.date} {r.ts}</TableCell>
+                  {!user && <TableCell className="text-xs">{r.key}</TableCell>}
+                  <TableCell className="font-mono text-xs">{r.endpoint.replace("/v1/", "")}</TableCell>
+                  <TableCell className="text-xs">{r.voice_id ?? "—"}</TableCell>
+                  <TableCell className={`text-right tabular-nums ${r.status >= 400 ? "text-red-600" : "text-emerald-700"}`}>{r.status}</TableCell>
+                  <TableCell className="text-right tabular-nums">{n(r.chars)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{r.audio_sec.toFixed(1)}s</TableCell>
+                  <TableCell className="text-right tabular-nums">{r.latency_s.toFixed(2)}s</TableCell>
+                </TableRow>
+              ))}
+              {recent.length === 0 && <TableRow><TableCell colSpan={8} className="py-8 text-center text-muted-foreground">No requests.</TableCell></TableRow>}
             </TableBody>
           </Table>
         </CardContent>
