@@ -6,7 +6,7 @@ generate speech from text, and (optionally) fine-tune a voice with LoRA.
 - **API** — `eleven_server.py`, ElevenLabs-compatible (`/v1/text-to-speech/{voice_id}`, `/v1/voices/add`, …) on port **8809**.
   Point an app that calls ElevenLabs at this server and send `xi-api-key`.
 - **UI** — `frontend/` (React + shadcn) on port **5173**: Studio, Voices, Train, Usage, API.
-- **Script markup** — `[pause 0.5]`, `<break time="1s" />`, and a leading `(style)` per line.
+- **Script markup** — `[pause 0.5]`, `<break time="1s" />`, `[fade 2]` (the line before it fades out over 2 s), and a leading `(style)` per line. `voice_settings.fade_out` (seconds) fades the end of the whole audio.
 - **Monitoring** — per-API-key request counts, errors and latency (SQLite, `usage/usage.db`).
 
 Only use voices that are yours or whose owner has agreed.

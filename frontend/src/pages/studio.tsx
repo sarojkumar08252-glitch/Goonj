@@ -30,6 +30,7 @@ export default function Studio() {
   const [speed, setSpeed] = useState(1.0)
   const [ambience, setAmbience] = useState(false)
   const [ambienceDb, setAmbienceDb] = useState(-30)
+  const [fadeOut, setFadeOut] = useState(0)
   const [cfg, setCfg] = useState(2.0)
   const [steps, setSteps] = useState(10)
   const [randomSeed, setRandomSeed] = useState(false)
@@ -73,6 +74,7 @@ export default function Studio() {
     const vs: Record<string, unknown> = { speed }
     if (style.trim()) vs.control = style.trim()
     if (ambience) { vs.ambience = true; vs.ambience_db = ambienceDb }
+    if (fadeOut > 0) vs.fade_out = fadeOut
     if (cfg !== 2.0) vs.cfg_value = cfg
     if (steps !== 10) vs.inference_timesteps = steps
     const body: Record<string, unknown> = { text, voice_settings: vs, seed: randomSeed ? Math.floor(Math.random() * 2 ** 32) : seed }
@@ -136,13 +138,13 @@ export default function Studio() {
             <CardTitle>Script</CardTitle>
             <CardDescription>
               {text.length}/{MAX_CHARS} characters
-              {info.script && ` · script mode: ${info.styled} styled line${info.styled === 1 ? "" : "s"}, ${info.pauses} exact pause${info.pauses === 1 ? "" : "s"} (${info.pauseSeconds.toFixed(1)} s)`}
+              {info.script && ` · script mode: ${info.styled} styled line${info.styled === 1 ? "" : "s"}, ${info.pauses} exact pause${info.pauses === 1 ? "" : "s"} (${info.pauseSeconds.toFixed(1)} s)${info.fades ? `, ${info.fades} fade-out${info.fades === 1 ? "" : "s"}` : ""}`}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-5">
             <Textarea ref={taRef} rows={8} maxLength={MAX_CHARS} className="min-h-44 rounded-2xl font-mono text-sm leading-6" value={text} onChange={(e) => setText(e.target.value)} />
             <p className="-mt-2 text-xs text-muted-foreground">
-              A line starting with <code>(style)</code> is spoken in that style, only for that line. <code>[pause 0.5]</code> adds exact silence. Plain text works as before.
+              A line starting with <code>(style)</code> is spoken in that style, only for that line. <code>[pause 0.5]</code> adds exact silence. <code>[fade 2]</code> fades the line before it out over 2 s. Plain text works as before.
             </p>
             <ScriptToolbar getSelection={getSelection} onEdit={applyEdit} />
             <Field label="Default style for the whole script (optional)" hint="Used for lines without their own (style).">
@@ -155,6 +157,7 @@ export default function Studio() {
           <CardHeader><CardTitle>Settings</CardTitle></CardHeader>
           <CardContent className="space-y-5">
             <SliderRow label="Pace" value={speed} onChange={setSpeed} min={0.5} max={2} step={0.05} fmt={(v) => `${v.toFixed(2)}x`} />
+            <SliderRow label="Fade-out at the end" value={fadeOut} onChange={setFadeOut} min={0} max={5} step={0.5} fmt={(v) => (v ? `${v} s` : "Off")} />
             <div className="divide-y rounded-2xl border px-4">
               <ToggleRow title="Room ambience" desc="Quiet background, like speech in a room." checked={ambience} onChange={setAmbience} />
               {ambience && (

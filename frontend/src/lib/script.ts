@@ -1,6 +1,7 @@
 // Helpers for the click-to-add script toolbar. They only edit text: the server understands the markup.
 //   (style)line text        -> style applies to that line only
 //   [pause 0.5]             -> exact silence in seconds
+//   [fade 2]                -> the line before it fades out over 2 seconds
 export type Edit = { value: string; start: number; end: number }
 
 const STYLE_AT_START = /^(\s*)\(([^()]*)\)\s*/
@@ -70,10 +71,11 @@ export function clearStyles(value: string, start: number, end: number, all = fal
 /** Quick read-out shown under the editor. */
 export function summarize(value: string) {
   const pauses = [...value.matchAll(/\[\s*pause\s+([0-9]*\.?[0-9]+)\s*(ms|s)?\s*\]|<\s*break\s+time\s*=\s*["']([0-9]*\.?[0-9]+)\s*(ms|s)?["']\s*\/?>/gi)]
+  const fades = [...value.matchAll(/\[\s*fade(?:[\s-]*out)?\s+[0-9]*\.?[0-9]+\s*(?:ms|s)?\s*\]/gi)].length
   const styled = value.split("\n").filter((l) => STYLE_AT_START.test(l)).length
   const secs = pauses.reduce((t, m) => {
     const v = parseFloat(m[1] ?? m[3])
     return t + ((m[2] ?? m[4] ?? "s").toLowerCase() === "ms" ? v / 1000 : v)
   }, 0)
-  return { script: pauses.length > 0 || styled > 0, pauses: pauses.length, pauseSeconds: secs, styled }
+  return { script: pauses.length > 0 || styled > 0 || fades > 0, pauses: pauses.length, pauseSeconds: secs, styled, fades }
 }

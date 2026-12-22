@@ -11,6 +11,7 @@ const PAUSES: (Chip & { text: string })[] = [
   { label: "New paragraph", text: "\n\n", hint: "Paragraph break" },
 ]
 const EXACT = ["0.3", "0.5", "1", "2"]
+const FADES = ["1", "2", "3"]
 const TONE: Chip[] = ["Excited", "Calm", "Warm", "Friendly", "Confident", "Serious", "Sad", "Whisper"].map((label) => ({ label }))
 const PITCH: Chip[] = [{ label: "Higher pitch" }, { label: "Lower pitch" }, { label: "Deep voice" }]
 const PACE: Chip[] = [{ label: "Fast-paced" }, { label: "Slow" }, { label: "Slightly slow" }]
@@ -57,6 +58,12 @@ export function ScriptToolbar({
         {EXACT.map((sec) => (
           <Button key={sec} type="button" size="sm" className={`${chip} bg-black text-white hover:bg-neutral-800`} onMouseDown={keep}
             onClick={run((v, s, e) => insertAt(v, s, e, ` [pause ${sec}] `))}>{sec} s</Button>
+        ))}
+      </Group>
+      <Group title="Fade-out (after the line)">
+        {FADES.map((sec) => (
+          <Button key={sec} type="button" variant="outline" size="sm" className={chip} title="The line before this tag fades out to silence" onMouseDown={keep}
+            onClick={run((v, s, e) => insertAt(v, s, e, ` [fade ${sec}] `))}>Fade {sec} s</Button>
         ))}
       </Group>
       <Group title="Tone (applies to the selected / current line)">{TONE.map(style)}</Group>

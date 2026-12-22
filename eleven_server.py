@@ -373,18 +373,21 @@ def _synth_builtin(voice: dict, text: str, speed: float, seed: Optional[int], op
 # the same seed keeps the voice identical, and silence is placed between the pieces.
 _PAUSE_RE = re.compile(r"""\[\s*pause\s+([0-9]*\.?[0-9]+)\s*(ms|s)?\s*\]|<\s*break\s+time\s*=\s*["']([0-9]*\.?[0-9]+)\s*(ms|s)?["']\s*/?>""", re.I)
 _STYLE_RE = re.compile(r"^\s*\(([^()]{1,200})\)\s*")
+# [fade 2] (or [fade-out 2s] / [fade 500ms]) right after a line: that line's voice fades out over its last 2 seconds.
+_FADE_RE = re.compile(r"\[\s*fade(?:[\s-]*out)?\s+([0-9]*\.?[0-9]+)\s*(ms|s)?\s*\]", re.I)
 MAX_PAUSE_S = 5.0
+MAX_FADE_S = 10.0
 MAX_SEGMENTS = 40
 LINE_GAP_S = 0.25   # between two lines
 BLANK_GAP_S = 0.45  # extra for a blank line (paragraph break)
 
 
 def is_script(text: str) -> bool:
-    return bool(_PAUSE_RE.search(text)) or any(_STYLE_RE.match(l) for l in text.splitlines())
+    return bool(_PAUSE_RE.search(text)) or bool(_FADE_RE.search(text)) or any(_STYLE_RE.match(l) for l in text.splitlines())
 
 
 def parse_script(text: str) -> list[tuple]:
-    """-> [("say", style|None, text), ("pause", seconds)]"""
+    """-> [("say", style|None, text, fade_out_seconds), ("pause", seconds)]"""
     items: list[tuple] = []
     for line in text.split("\n"):
         if not line.strip():
@@ -395,17 +398,24 @@ def parse_script(text: str) -> list[tuple]:
         if m:
             style, line = m.group(1).strip(), line[m.end():]
         pos = 0
-        for pm in _PAUSE_RE.finditer(line):
+        for pm in sorted([*_PAUSE_RE.finditer(line), *_FADE_RE.finditer(line)], key=lambda m: m.start()):
             chunk = line[pos:pm.start()].strip()
             if chunk:
-                items.append(("say", style, chunk))
-            val = float(pm.group(1) or pm.group(3))
-            unit = (pm.group(2) or pm.group(4) or "s").lower()
-            items.append(("pause", min(MAX_PAUSE_S, val / 1000 if unit == "ms" else val)))
+                items.append(("say", style, chunk, 0.0))
+            if pm.re is _FADE_RE:  # fades the spoken line before it
+                sec = min(MAX_FADE_S, float(pm.group(1)) / (1000 if (pm.group(2) or "s").lower() == "ms" else 1))
+                for k in range(len(items) - 1, -1, -1):
+                    if items[k][0] == "say":
+                        items[k] = (*items[k][:3], sec)
+                        break
+            else:
+                val = float(pm.group(1) or pm.group(3))
+                unit = (pm.group(2) or pm.group(4) or "s").lower()
+                items.append(("pause", min(MAX_PAUSE_S, val / 1000 if unit == "ms" else val)))
             pos = pm.end()
         tail = line[pos:].strip()
         if tail:
-            items.append(("say", style, tail))
+            items.append(("say", style, tail, 0.0))
         items.append(("pause", LINE_GAP_S))
     # merge neighbouring pauses, drop leading/trailing silence
     merged: list[tuple] = []
@@ -451,6 +461,16 @@ def split_text(text: str, limit: int) -> list[str]:
     return chunks or [text]
 
 
+def fade_out(wav: np.ndarray, sr: int, secs: float) -> np.ndarray:
+    """Smooth (raised-cosine) fade to silence over the last `secs` seconds."""
+    n = min(len(wav), int(sr * max(0.0, secs)))
+    if n < 2:
+        return wav
+    out = np.array(wav, dtype=np.float32, copy=True)
+    out[-n:] *= (0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, n)))).astype(np.float32)
+    return out
+
+
 def _run_jobs(voice: dict, jobs: list[tuple[str, dict]], speed: float, seed: Optional[int]) -> list[tuple[np.ndarray, int]]:
     """Generate every (text, opts) piece. In parallel when the fast engine can batch them (never from the GPU thread:
     pieces that fall back to the built-in model need that thread), otherwise one after another."""
@@ -462,6 +482,13 @@ def _run_jobs(voice: dict, jobs: list[tuple[str, dict]], speed: float, seed: Opt
 
 
 def synth_script(voice: dict, text: str, speed: float, seed: Optional[int], opts: Optional[dict] = None) -> tuple[np.ndarray, int]:
+    """Whole request: the text (see _synth_script) plus the optional fade-out of the very end of the audio."""
+    wav, sr = _synth_script(voice, text, speed, seed, opts)
+    secs = float((opts or {}).get("fade_out") or 0.0)
+    return (fade_out(wav, sr, secs), sr) if secs > 0 else (wav, sr)
+
+
+def _synth_script(voice: dict, text: str, speed: float, seed: Optional[int], opts: Optional[dict] = None) -> tuple[np.ndarray, int]:
     """Plain text: one synth() call (long text is cut into sentence groups, generated in parallel).
     Script markup: every line / pause becomes its own piece, generated in parallel on the fast engine."""
     opts = dict(opts or {})
@@ -488,24 +515,29 @@ def synth_script(voice: dict, text: str, speed: float, seed: Optional[int], opts
     mix_ambience, amb_db = bool(opts.pop("ambience", False)), float(opts.get("ambience_db", -30.0))
     seg_seed = seed if seed is not None else voice.get("seed", 42)
     jobs: list[tuple[str, dict]] = []
+    fades: list[float] = []
     order: list[tuple] = []  # ("pause", seconds) | ("say", index into jobs)
     for it in items:
         if it[0] == "pause":
             order.append(it)
             continue
-        _, style, chunk = it
+        _, style, chunk, fade = it
         seg_opts = dict(opts)
         if style:
             seg_opts["control"] = style
         order.append(("say", len(jobs)))
         jobs.append((chunk, seg_opts))
+        fades.append(fade)
     if not jobs:
         raise ValueError("Script has nothing to say.")
     results = _run_jobs(voice, jobs, speed, seg_seed)
     sr = results[0][1]
     pieces: list[np.ndarray] = []
     for kind, val in order:
-        pieces.append(np.zeros(int(sr * val), dtype=np.float32) if kind == "pause" else results[val][0])
+        if kind == "pause":
+            pieces.append(np.zeros(int(sr * val), dtype=np.float32))
+        else:
+            pieces.append(fade_out(results[val][0], sr, fades[val]) if fades[val] > 0 else results[val][0])
     out = np.concatenate(pieces)
     if mix_ambience:
         out = mix_room_ambience(out, sr, amb_db)
@@ -854,6 +886,7 @@ class VoiceSettings(BaseModel):
     control: Optional[str] = Field(default=None, max_length=300)       # style instruction for this request
     ambience: Optional[bool] = False                                   # quiet room tone under the voice
     ambience_db: Optional[float] = Field(default=-30.0, ge=-45, le=-10)
+    fade_out: Optional[float] = Field(default=0.0, ge=0.0, le=10.0)    # seconds: fade the end of the whole audio to silence
     cfg_value: Optional[float] = Field(default=None, ge=1.0, le=3.0)
     inference_timesteps: Optional[int] = Field(default=None, ge=1, le=50)
 
@@ -896,7 +929,7 @@ async def _run_tts_voice(voice: dict, voice_id: str, body: TTSRequest, output_fo
     vs = body.voice_settings
     opts = (
         {
-            "control": vs.control, "ambience": vs.ambience, "ambience_db": vs.ambience_db,
+            "control": vs.control, "ambience": vs.ambience, "ambience_db": vs.ambience_db, "fade_out": vs.fade_out or None,
             "cfg_value": vs.cfg_value, "inference_timesteps": vs.inference_timesteps,
             "lora": body.lora,
         }
@@ -1234,6 +1267,7 @@ async def preview_voice(
     speed: float = Form(1.0),
     ambience: bool = Form(False),
     ambience_db: float = Form(-30.0),
+    fade_out: float = Form(0.0, ge=0.0, le=10.0),   # seconds
     lora: Optional[str] = Form(None),
     denoise: bool = Form(False),             # clean background noise from the uploaded recording first
     output_format: str = Query("mp3_44100_128"),
@@ -1248,7 +1282,7 @@ async def preview_voice(
     wav = await _read_reference(files)
     body = TTSRequest(
         text=text, seed=seed if seed is not None else 42, lora=(lora or None),
-        voice_settings=VoiceSettings(speed=speed, ambience=ambience, ambience_db=ambience_db, cfg_value=cfg_value),
+        voice_settings=VoiceSettings(speed=speed, ambience=ambience, ambience_db=ambience_db, fade_out=fade_out, cfg_value=cfg_value),
     )
     with tempfile.TemporaryDirectory(prefix="goonj_preview_") as tmp:  # deleted even on errors
         voice = {"reference_wav": None, "prompt_text": "", "control": (control or "").strip(), "seed": body.seed}

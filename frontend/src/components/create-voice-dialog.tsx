@@ -214,7 +214,7 @@ export function CreateVoiceDialog({
             <summary className="cursor-pointer select-none font-medium">Script tools — pauses, tone, pitch, pace, ending</summary>
             <div className="mt-3 space-y-3">
               <ScriptToolbar getSelection={getSelection} onEdit={applyEdit} />
-              {(() => { const i = summarize(previewText); return i.styled > 0 || i.pauses > 0 ? <p className="text-xs text-muted-foreground">Script mode: {i.styled} styled lines, {i.pauses} exact pauses ({Number(i.pauseSeconds.toFixed(1))} s)</p> : null })()}
+              {(() => { const i = summarize(previewText); return i.script ? <p className="text-xs text-muted-foreground">Script mode: {i.styled} styled lines, {i.pauses} exact pauses ({Number(i.pauseSeconds.toFixed(1))} s){i.fades ? `, ${i.fades} fade-out${i.fades === 1 ? "" : "s"}` : ""}</p> : null })()}
             </div>
           </details>
           <details className="rounded-2xl border bg-background p-3 text-sm">
