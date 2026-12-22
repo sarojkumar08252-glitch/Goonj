@@ -33,6 +33,8 @@ export default function Studio() {
   const [fadeOut, setFadeOut] = useState(0)
   const [cfg, setCfg] = useState(1.5)
   const [steps, setSteps] = useState(10)
+  const [fmt, setFmt] = useState<"mp3" | "wav">(localStorage.getItem("goonj_format") === "wav" ? "wav" : "mp3")
+  const [audioExt, setAudioExt] = useState<"mp3" | "wav">("mp3")
   const [randomSeed, setRandomSeed] = useState(false)
   const [seed, setSeed] = useState(42)
 
@@ -81,7 +83,7 @@ export default function Studio() {
     setBusy(true)
     const t0 = performance.now()
     try {
-      const res = await fetch(`/v1/text-to-speech/${voiceId}?output_format=mp3_44100_128`, {
+      const res = await fetch(`/v1/text-to-speech/${voiceId}?output_format=${fmt === "wav" ? "wav_48000" : "mp3_44100_128"}`, {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
       })
       if (!res.ok) {
@@ -89,6 +91,7 @@ export default function Studio() {
         throw new Error(d?.detail?.message ?? `Request failed (${res.status})`)
       }
       const blob = await res.blob()
+      setAudioExt(fmt)
       setAudioUrl((old) => { if (old) URL.revokeObjectURL(old); return URL.createObjectURL(blob) })
       setTook((performance.now() - t0) / 1000)
     } catch (e) {
@@ -157,6 +160,16 @@ export default function Studio() {
           <CardHeader><CardTitle>Settings</CardTitle></CardHeader>
           <CardContent className="space-y-5">
             <SliderRow label="Pace" value={speed} onChange={setSpeed} min={0.5} max={2} step={0.05} fmt={(v) => `${v.toFixed(2)}x`} />
+            <Field label="Audio format" hint="MP3 is small (~1 MB/min), good for sending. WAV is lossless 48 kHz (~6 MB/min), good for editing.">
+              <Select items={[{ value: "mp3", label: "MP3" }, { value: "wav", label: "WAV (lossless)" }]} value={fmt}
+                onValueChange={(v) => { setFmt(v as "mp3" | "wav"); localStorage.setItem("goonj_format", v as string) }}>
+                <SelectTrigger className="h-11 w-full rounded-full px-4"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="mp3">MP3</SelectItem>
+                  <SelectItem value="wav">WAV (lossless)</SelectItem>
+                </SelectContent>
+              </Select>
+            </Field>
             <SliderRow label="Fade-out at the end" value={fadeOut} onChange={setFadeOut} min={0} max={5} step={0.5} fmt={(v) => (v ? `${v} s` : "Off")} />
             <div className="divide-y rounded-2xl border px-4">
               <ToggleRow title="Room ambience" desc="Quiet background, like speech in a room." checked={ambience} onChange={setAmbience} />
@@ -207,7 +220,7 @@ export default function Studio() {
                   <audio controls src={audioUrl} className="w-full" />
                   <div className="flex items-center gap-3">
                     {took !== null && <Badge variant="secondary">{took.toFixed(1)} s</Badge>}
-                    <Button variant="outline" className="rounded-full" nativeButton={false} render={<a href={audioUrl} download="goonj.mp3" />}>
+                    <Button variant="outline" className="rounded-full" nativeButton={false} render={<a href={audioUrl} download={`goonj.${audioExt}`} />}>
                       <Download className="size-4" /> Download
                     </Button>
                   </div>
