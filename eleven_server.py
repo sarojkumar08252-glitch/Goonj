@@ -177,6 +177,9 @@ def _label_for(key: Optional[str]) -> Optional[str]:
     return row["label"] if row else None
 
 
+MAX_VOICES_PER_KEY = int(os.environ.get("GOONJ_MAX_VOICES_PER_KEY", "5"))
+
+
 def check_key(xi_api_key: Optional[str], authorization: Optional[str]) -> str:
     key = xi_api_key
     if not key and authorization and authorization.lower().startswith("bearer "):
@@ -185,6 +188,24 @@ def check_key(xi_api_key: Optional[str], authorization: Optional[str]) -> str:
     if label is None:
         raise _err(401, "invalid_api_key", "Invalid or missing xi-api-key.")
     return label
+
+
+def _caller(xi_api_key: Optional[str], authorization: Optional[str]) -> dict:
+    """Who is calling. Keys from GOONJ_API_KEYS (the UI, your own apps) have full access; self-service keys only see
+    the built-in sample voices plus the voices they created themselves, and cannot use LoRA adapters."""
+    label = check_key(xi_api_key, authorization)
+    key = xi_api_key or (authorization or "")[7:].strip()
+    row = _user_keys.get(_key_hash(key))
+    return {"label": label, "id": row["id"] if row else None, "full": row is None}
+
+
+def _can_use(v: dict, caller: dict) -> bool:
+    return caller["full"] or not v.get("created") or v.get("owner") == caller["id"]
+
+
+def _no_lora_for(caller: dict, *adapters: Optional[str]) -> None:
+    if not caller["full"] and any(adapters):
+        raise _err(403, "lora_not_allowed", "Fine-tuned (LoRA) voices are not available for this API key.")
 
 
 _FMT = re.compile(r"^(mp3|pcm|ulaw|wav)_(\d+)(?:_(\d+))?$")
@@ -925,10 +946,11 @@ class TTSRequest(BaseModel):
     lora: Optional[str] = None  # extension: LoRA adapter id ('run/checkpoint'); default = the voice's own
 
 
-async def _run_tts(voice_id: str, body: TTSRequest, output_format: str) -> tuple[bytes, str, str]:
+async def _run_tts(voice_id: str, body: TTSRequest, output_format: str, caller: dict) -> tuple[bytes, str, str]:
     voice = _state["voices"].get(voice_id)
-    if not voice:
+    if not voice or not _can_use(voice, caller):
         raise _err(404, "voice_not_found", f"Voice '{voice_id}' not found.")
+    _no_lora_for(caller, body.lora, voice.get("lora"))
     return await _run_tts_voice(voice, voice_id, body, output_format)
 
 
@@ -1020,8 +1042,8 @@ async def tts(
     xi_api_key: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
 ):
-    check_key(xi_api_key, authorization)
-    audio, mime, rid = await _run_tts(voice_id, body, output_format)
+    caller = _caller(xi_api_key, authorization)
+    audio, mime, rid = await _run_tts(voice_id, body, output_format, caller)
     return Response(audio, media_type=mime, headers={"request-id": rid})
 
 
@@ -1033,8 +1055,8 @@ async def tts_stream(
     xi_api_key: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
 ):
-    check_key(xi_api_key, authorization)
-    audio, mime, rid = await _run_tts(voice_id, body, output_format)
+    caller = _caller(xi_api_key, authorization)
+    audio, mime, rid = await _run_tts(voice_id, body, output_format, caller)
 
     async def chunks():
         for i in range(0, len(audio), 16384):
@@ -1442,7 +1464,7 @@ async def preview_voice(
     authorization: Optional[str] = Header(None),
 ):
     """Try a voice WITHOUT saving it: the recording lives in a temp folder for this request only."""
-    check_key(xi_api_key, authorization)
+    _no_lora_for(_caller(xi_api_key, authorization), lora)
     files = [f for f in (files or []) if f.filename]
     if not files and not (control or "").strip() and not lora:
         raise _err(422, "missing_input", "Upload audio file(s) to clone a voice, or give a 'control' description to design one.")
@@ -1480,7 +1502,10 @@ async def add_voice(
     xi_api_key: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
 ):
-    check_key(xi_api_key, authorization)
+    caller = _caller(xi_api_key, authorization)
+    _no_lora_for(caller, lora)
+    if not caller["full"] and sum(1 for v in _state["voices"].values() if v.get("owner") == caller["id"]) >= MAX_VOICES_PER_KEY:
+        raise _err(429, "too_many_voices", f"This API key can keep up to {MAX_VOICES_PER_KEY} voices. Delete one first.")
     if lora and not adapter_path(lora):
         raise _err(422, "lora_not_found", "That LoRA adapter does not exist.")
     if not name.strip():
@@ -1521,6 +1546,7 @@ async def add_voice(
         "cfg_value": cfg_value if cfg_value is not None else 2.0,
         "inference_timesteps": 10,
         "created": int(time.time()),
+        **({} if caller["full"] else {"owner": caller["id"]}),   # self-service keys own what they create
     }
     with _voices_lock:
         _state["voices"][vid] = entry
@@ -1531,11 +1557,14 @@ async def add_voice(
 
 @app.delete("/v1/voices/{voice_id}")
 async def delete_voice(voice_id: str, xi_api_key: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
-    check_key(xi_api_key, authorization)
+    caller = _caller(xi_api_key, authorization)
     with _voices_lock:
-        v = _state["voices"].pop(voice_id, None)
-        if v is None:
+        v = _state["voices"].get(voice_id)
+        if v is None or not _can_use(v, caller):
             raise _err(404, "voice_not_found", f"Voice '{voice_id}' not found.")
+        if not caller["full"] and v.get("owner") != caller["id"]:
+            raise _err(403, "not_your_voice", "You can only delete voices you created.")
+        _state["voices"].pop(voice_id)
         save_voices()
     vdir = (STORE_DIR / voice_id).resolve()
     if vdir.parent == STORE_DIR.resolve() and vdir.exists():
@@ -1560,15 +1589,15 @@ def _voice_json(vid: str, v: dict) -> dict:
 
 @app.get("/v1/voices")
 async def list_voices(xi_api_key: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
-    check_key(xi_api_key, authorization)
-    return {"voices": [_voice_json(k, v) for k, v in _state["voices"].items()]}
+    caller = _caller(xi_api_key, authorization)
+    return {"voices": [_voice_json(k, v) for k, v in _state["voices"].items() if _can_use(v, caller)]}
 
 
 @app.get("/v1/voices/{voice_id}")
 async def get_voice(voice_id: str, xi_api_key: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
-    check_key(xi_api_key, authorization)
+    caller = _caller(xi_api_key, authorization)
     v = _state["voices"].get(voice_id)
-    if not v:
+    if not v or not _can_use(v, caller):
         raise _err(404, "voice_not_found", f"Voice '{voice_id}' not found.")
     return _voice_json(voice_id, v)
 
@@ -1731,8 +1760,8 @@ async def train_delete_run(run: str, x_admin_key: Optional[str] = Header(None)):
 
 @app.get("/v1/loras")
 async def loras(xi_api_key: Optional[str] = Header(None), authorization: Optional[str] = Header(None)):
-    check_key(xi_api_key, authorization)
-    return {"loras": list_adapters()}
+    caller = _caller(xi_api_key, authorization)
+    return {"loras": list_adapters() if caller["full"] else []}
 
 
 @app.get("/health")

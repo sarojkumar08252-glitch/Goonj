@@ -64,6 +64,9 @@ The key is shown once and only its SHA-256 hash is stored in `usage/usage.db` (t
 Usage is tracked per key: users see their own on the same page (`GET /account/usage` with their key) and you see everyone's on the
 **Usage** page ("API key owners": name, email, requests, characters, audio, Revoke/Restore).
 Keys from `GOONJ_API_KEYS` keep working as before. Limits: `GOONJ_MAX_KEYS_PER_EMAIL` (3), `GOONJ_SIGNUPS_PER_IP_HOUR` (5).
+**Voice access:** keys from `GOONJ_API_KEYS` (the UI, your apps) see and manage everything. A self-service key sees only the built-in sample voices
+plus voices it created itself (max `GOONJ_MAX_VOICES_PER_KEY`, 5); it cannot see, use or delete anyone else's voices and cannot use LoRA adapters.
+Voices without an owner (all voices created before this feature) are therefore private to the server's own keys.
 `GOONJ_SIGNUP=0` closes sign-up. The email is **not verified** (no mail is sent), so treat it as a label, not proof.
 
 ## Fast engine (Nano-vLLM) — optional, 20x faster for many users at once

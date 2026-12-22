@@ -6,7 +6,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Field } from "@/components/field"
-import { api } from "@/lib/api"
+import { api, API_PUBLIC } from "@/lib/api"
 
 type Created = { api_key: string; key_id: string; name: string; email: string; note: string }
 type Totals = { requests: number; fulfilled: number; characters: number; audio_seconds: number; last_request: string | null }
@@ -98,6 +98,13 @@ export default function KeysPage() {
                 </Button>
               </div>
               <div className="text-xs text-muted-foreground">Send it as the <code>xi-api-key</code> header (see the API page).</div>
+              <div className="space-y-1 pt-2 text-xs">
+                <div className="font-medium">1. Get voice IDs (you see the sample voices and the ones you create):</div>
+                <pre className="overflow-x-auto rounded-xl bg-white p-3">{`curl ${API_PUBLIC}/v1/voices -H "xi-api-key: ${created.api_key}"`}</pre>
+                <div className="font-medium">2. Generate speech with a voice_id:</div>
+                <pre className="overflow-x-auto rounded-xl bg-white p-3">{`curl -X POST ${API_PUBLIC}/v1/text-to-speech/demo_voice \\\n  -H "xi-api-key: ${created.api_key}" -H "content-type: application/json" \\\n  -d '{"text":"Namaste, aap kaise hain?"}' -o out.mp3`}</pre>
+                <div className="text-muted-foreground">To use your own voice, create one on the Voices page or with <code>POST /v1/voices/add</code>; its voice_id is returned.</div>
+              </div>
             </div>
           )}
         </CardContent>
