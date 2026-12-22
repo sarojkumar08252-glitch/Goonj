@@ -48,6 +48,18 @@ from pydantic import BaseModel, Field
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("goonj.eleven")
+# Same lines also go to a file that survives restarts (shown on the Usage page): usage/server.log, 5 MB x 3 files.
+LOG_FILE = Path(os.environ.get("GOONJ_LOG_FILE", Path(__file__).resolve().parent / "usage" / "server.log"))
+try:
+    from logging.handlers import RotatingFileHandler
+
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _fh = RotatingFileHandler(LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    _fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    logging.getLogger().addHandler(_fh)
+    logging.getLogger("uvicorn.error").addHandler(_fh)
+except Exception:  # noqa: BLE001 - a read-only folder must not stop the server
+    pass
 
 ROOT = Path(__file__).parent.resolve()
 VOICES_FILE = Path(os.environ.get("GOONJ_VOICES_FILE", ROOT / "voices" / "voices.json"))
@@ -913,13 +925,15 @@ app = FastAPI(title="Goonj ElevenLabs-compatible TTS", lifespan=lifespan)
 
 
 @app.exception_handler(HTTPException)
-async def _http_err(_: Request, exc: HTTPException):
+async def _http_err(request: Request, exc: HTTPException):
     detail = exc.detail if isinstance(exc.detail, dict) else {"status": "error", "message": str(exc.detail)}
+    request.state.error = f"{detail.get('status', 'error')}: {detail.get('message', '')}"[:400]
     return JSONResponse(status_code=exc.status_code, content={"detail": detail})
 
 
 @app.exception_handler(RequestValidationError)
-async def _val_err(_: Request, exc: RequestValidationError):
+async def _val_err(request: Request, exc: RequestValidationError):
+    request.state.error = "invalid request: " + "; ".join(f"{'.'.join(str(x) for x in e.get('loc', [])[1:])}: {e.get('msg')}" for e in exc.errors())[:380]
     return JSONResponse(status_code=422, content={"detail": exc.errors()})
 
 
@@ -1080,6 +1094,10 @@ _db.execute(
         id TEXT PRIMARY KEY, name TEXT, email TEXT, key_hash TEXT UNIQUE, prefix TEXT,
         created REAL, revoked REAL, ip TEXT)"""
 )
+try:
+    _db.execute("ALTER TABLE requests ADD COLUMN error TEXT")  # why a request failed (added later; old rows stay empty)
+except sqlite3.OperationalError:
+    pass
 _db.execute("CREATE INDEX IF NOT EXISTS idx_req_ts ON requests(ts)")
 _db.execute("CREATE INDEX IF NOT EXISTS idx_req_key ON requests(key_label, ts)")
 _db.commit()
@@ -1105,24 +1123,28 @@ async def usage_middleware(request: Request, call_next):
     t0 = time.time()
     key = _extract_key(request)
     label = _label_for(key) or "unauthenticated"
-    status, rid, response = 500, None, None
+    status, rid, response, crash = 500, None, None, None
     try:
         response = await call_next(request)
         status = response.status_code
         rid = response.headers.get("request-id")
         return response
+    except Exception as e:  # noqa: BLE001 - unhandled error: remember it, then let it propagate
+        crash = f"{type(e).__name__}: {e}"[:400]
+        raise
     finally:
         meta = _req_meta.pop(rid, {}) if rid else {}
         route = request.scope.get("route")
         try:
             with _db_lock:
                 _db.execute(
-                    "INSERT INTO requests VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO requests (ts,key_label,method,endpoint,voice_id,status,chars,audio_sec,latency,ip,error) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         t0, label, request.method, getattr(route, "path", path),
                         request.path_params.get("voice_id"), status,
                         meta.get("chars", 0), meta.get("audio_sec", 0.0), time.time() - t0,
                         request.client.host if request.client else None,
+                        (crash or getattr(request.state, "error", None) or (f"HTTP {status}" if status >= 400 else None)),
                     ),
                 )
                 _db.commit()
@@ -1350,10 +1372,12 @@ async def admin_timeline(window: str = Query("24h"), bucket: str = Query("hour")
 
 @app.get("/admin/recent")
 async def admin_recent(limit: int = Query(50, ge=1, le=500), key: Optional[str] = None, window: str = Query("all"),
-                       x_admin_key: Optional[str] = Header(None)):
+                       failed: bool = False, x_admin_key: Optional[str] = Header(None)):
     check_admin(x_admin_key)
-    q = "SELECT ts,key_label,method,endpoint,voice_id,status,chars,audio_sec,latency,ip FROM requests WHERE ts>=?"
+    q = "SELECT ts,key_label,method,endpoint,voice_id,status,chars,audio_sec,latency,ip,error FROM requests WHERE ts>=?"
     args: list = [_since(window)]
+    if failed:
+        q += " AND status>=400"
     if key:
         q += " AND key_label=?"
         args.append(key)
@@ -1361,8 +1385,34 @@ async def admin_recent(limit: int = Query(50, ge=1, le=500), key: Optional[str] 
     args.append(limit)
     with _db_lock:
         rows = _db.execute(q, args).fetchall()
-    cols = ["ts", "key", "method", "endpoint", "voice_id", "status", "chars", "audio_sec", "latency_s", "ip"]
+    cols = ["ts", "key", "method", "endpoint", "voice_id", "status", "chars", "audio_sec", "latency_s", "ip", "error"]
     return [{**dict(zip(cols, (time.strftime("%H:%M:%S", time.localtime(r[0])), *r[1:]))), "date": time.strftime("%Y-%m-%d", time.localtime(r[0]))} for r in rows]
+
+
+_TS_LINE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+
+
+@app.get("/admin/logs")
+async def admin_logs(lines: int = Query(200, ge=10, le=2000), level: str = Query("all"), x_admin_key: Optional[str] = Header(None)):
+    """Tail of the server log (usage/server.log). level=warn keeps only WARNING/ERROR entries (with their tracebacks)."""
+    check_admin(x_admin_key)
+    try:
+        with open(LOG_FILE, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 1_500_000))
+            text = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return {"path": str(LOG_FILE), "lines": []}
+    rows = text.splitlines()
+    if level == "warn":
+        keep, on = [], False
+        for ln in rows:
+            if _TS_LINE.match(ln):
+                on = " [WARNING] " in ln or " [ERROR] " in ln or " [CRITICAL] " in ln
+            if on:
+                keep.append(ln)
+        rows = keep
+    return {"path": str(LOG_FILE), "lines": rows[-lines:]}
 
 
 _DASH = """<!doctype html><meta charset=utf-8><title>Goonj usage</title>

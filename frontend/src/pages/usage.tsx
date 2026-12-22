@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { KeyRound, Loader2, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -18,7 +18,7 @@ type Owner = {
   key_id: string; name: string; email: string; prefix: string; created: string; revoked: boolean
   requests: number; fulfilled: number; characters: number; audio_seconds: number; last_request: string | null
 }
-type Recent = { date: string; ts: string; key: string; endpoint: string; voice_id: string | null; status: number; chars: number; audio_sec: number; latency_s: number }
+type Recent = { error: string | null; date: string; ts: string; key: string; endpoint: string; voice_id: string | null; status: number; chars: number; audio_sec: number; latency_s: number }
 type Point = { time: string; key: string; requests: number; fulfilled: number }
 
 const WINDOWS = [
@@ -48,6 +48,9 @@ export default function UsagePage() {
   const [points, setPoints] = useState<Point[]>([])
   const [owners, setOwners] = useState<Owner[]>([])
   const [recent, setRecent] = useState<Recent[]>([])
+  const [failedOnly, setFailedOnly] = useState(false)
+  const [logLevel, setLogLevel] = useState("all")
+  const [logLines, setLogLines] = useState<string[]>([])
   const [user, setUser] = useState("")   // "" = all users, else a key label ("Name (id)")
   const [signup, setSignup] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -60,12 +63,14 @@ export default function UsagePage() {
       const headers = { "x-admin-key": adminKey }
       const bucket = win === "1h" ? "minute" : win === "24h" ? "hour" : "day"
       const k = user ? `&key=${encodeURIComponent(user)}` : ""
-      const [u, t, o, rc] = await Promise.all([
+      const [u, t, o, rc, lg] = await Promise.all([
         api<Usage>(`/admin/usage?window=${win}`, { headers }),
         api<Point[]>(`/admin/usage/timeline?window=${win}&bucket=${bucket}${k}`, { headers }),
         api<{ signup_enabled: boolean; keys: Owner[] }>("/admin/keys", { headers }),
-        api<Recent[]>(`/admin/recent?limit=50&window=${win}${k}`, { headers }),
+        api<Recent[]>(`/admin/recent?limit=50&window=${win}${k}${failedOnly ? "&failed=true" : ""}`, { headers }),
+        api<{ lines: string[] }>(`/admin/logs?lines=300&level=${logLevel}`, { headers }),
       ])
+      setLogLines(lg.lines)
       setData(u); setPoints(t); setRecent(rc); setOwners(o.keys); setSignup(o.signup_enabled); setError(null)
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not load usage")
@@ -73,8 +78,10 @@ export default function UsagePage() {
     } finally {
       setLoading(false)
     }
-  }, [adminKey, win, user])
+  }, [adminKey, win, user, failedOnly, logLevel])
 
+  const logRef = useRef<HTMLPreElement>(null)
+  useEffect(() => { if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight }, [logLines])
   useEffect(() => { void load() }, [load])
   useEffect(() => {
     if (!auto || !adminKey) return
@@ -125,6 +132,10 @@ export default function UsagePage() {
   const userItems = [{ value: "", label: "All users" }, ...[...who.entries()].map(([value, label]) => ({ value, label }))]
   const total = rows.reduce((s, r) => s + r.requests, 0)
   const ok = rows.reduce((s, r) => s + r.fulfilled, 0)
+  const failed = total - ok
+  const f429 = rows.reduce((s, r) => s + r.rejected_429, 0)
+  const f4xx = rows.reduce((s, r) => s + r.client_errors_4xx, 0)
+  const f5xx = rows.reduce((s, r) => s + r.server_errors_5xx, 0)
   const audio = rows.reduce((s, r) => s + r.audio_seconds, 0)
   const chars = rows.reduce((s, r) => s + r.characters, 0)
 
@@ -158,9 +169,10 @@ export default function UsagePage() {
         </Button>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
         <Kpi label="Requests" value={n(total)} sub={`${data?.in_flight_now ?? 0} in flight now · queue ${data?.max_queue ?? "-"}`} />
         <Kpi label="Fulfilled" value={n(ok)} sub={total ? `${((ok / total) * 100).toFixed(1)}% success` : "—"} />
+        <Kpi label="Failed" value={n(failed)} sub={failed ? `${f5xx} server error · ${f4xx} bad request · ${f429} queue full` : "none"} />
         <Kpi label="Audio generated" value={`${(audio / 60).toFixed(1)} min`} sub={`${n(Math.round(audio))} seconds`} />
         <Kpi label="Characters" value={n(chars)} />
       </div>
@@ -226,7 +238,10 @@ export default function UsagePage() {
       <Card>
         <CardHeader>
           <CardTitle>Recent requests{user ? ` — ${who.get(user) ?? user}` : ""}</CardTitle>
-          <CardDescription>Latest 50 in this window{user ? " from the selected user only" : ""}. Choose a user at the top to filter.</CardDescription>
+          <CardDescription className="flex flex-wrap items-center gap-4">
+            <span>Latest 50 in this window{user ? " from the selected user only" : ""}.</span>
+            <span className="flex items-center gap-2">Failed only <Switch checked={failedOnly} onCheckedChange={setFailedOnly} /></span>
+          </CardDescription>
         </CardHeader>
         <CardContent>
           <Table>
@@ -234,7 +249,7 @@ export default function UsagePage() {
               <TableRow>
                 <TableHead>Time</TableHead>{!user && <TableHead>User</TableHead>}<TableHead>Endpoint</TableHead><TableHead>Voice</TableHead>
                 <TableHead className="text-right">Status</TableHead><TableHead className="text-right">Chars</TableHead>
-                <TableHead className="text-right">Audio</TableHead><TableHead className="text-right">Time taken</TableHead>
+                <TableHead className="text-right">Audio</TableHead><TableHead className="text-right">Time taken</TableHead><TableHead>Reason</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -248,11 +263,33 @@ export default function UsagePage() {
                   <TableCell className="text-right tabular-nums">{n(r.chars)}</TableCell>
                   <TableCell className="text-right tabular-nums">{r.audio_sec.toFixed(1)}s</TableCell>
                   <TableCell className="text-right tabular-nums">{r.latency_s.toFixed(2)}s</TableCell>
+                  <TableCell className="max-w-72 truncate text-xs text-red-600" title={r.error ?? ""}>{r.status >= 400 ? (r.error ?? "—") : ""}</TableCell>
                 </TableRow>
               ))}
-              {recent.length === 0 && <TableRow><TableCell colSpan={8} className="py-8 text-center text-muted-foreground">No requests.</TableCell></TableRow>}
+              {recent.length === 0 && <TableRow><TableCell colSpan={9} className="py-8 text-center text-muted-foreground">No requests.</TableCell></TableRow>}
             </TableBody>
           </Table>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Server log</CardTitle>
+          <CardDescription className="flex flex-wrap items-center gap-3">
+            <span>Newest at the bottom. Saved in usage/server.log, so it survives restarts.</span>
+            <Select items={[{ value: "all", label: "Everything" }, { value: "warn", label: "Warnings & errors only" }]} value={logLevel} onValueChange={(v) => setLogLevel(v as string)}>
+              <SelectTrigger className="h-8 w-52 rounded-full px-3 text-xs"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">Everything</SelectItem>
+                <SelectItem value="warn">Warnings &amp; errors only</SelectItem>
+              </SelectContent>
+            </Select>
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <pre ref={logRef} className="max-h-96 overflow-auto rounded-2xl bg-neutral-950 p-4 text-xs leading-relaxed text-neutral-200" data-testid="server-log">
+            {logLines.length ? logLines.join("\n") : "No log lines yet."}
+          </pre>
         </CardContent>
       </Card>
 
