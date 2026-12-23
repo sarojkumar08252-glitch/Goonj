@@ -361,6 +361,7 @@ REPEAT_RETRIES = int(os.environ.get("GOONJ_REPEAT_RETRIES", "2"))
 
 def _synth_nano(voice: dict, text: str, speed: float, seed: Optional[int], opts: dict) -> tuple[np.ndarray, int]:
     """Fast path: batched on the Nano-vLLM engine. Safe to call from many threads at once."""
+    spoken_chars = len(text)   # the style prefix below is not spoken: measure the repeat guard on the real text
     control = (opts.get("control") or voice.get("control") or "").strip()
     if control and not voice.get("prompt_text"):
         text = f"({re.sub(r'[()（）]', '', control)}){text}"
@@ -376,7 +377,7 @@ def _synth_nano(voice: dict, text: str, speed: float, seed: Optional[int], opts:
     wav, sr = _nano_generate(payload)
     # Repeat guard: when the model loops on a phrase the audio comes out far longer than the text
     # needs (normal Hindi/English ~0.08 s per character). Redo that piece on another seed.
-    chars = max(1, len(text))
+    chars = max(1, spoken_chars)
     limit = max(3.0, chars * 0.08 * 2.2 + 1.0)
     for k in range(1, REPEAT_RETRIES + 1):
         if len(wav) / sr <= limit:
