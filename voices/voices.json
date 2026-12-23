@@ -9,18 +9,18 @@
     "cfg_value": 2.0,
     "inference_timesteps": 10
   },
-  "b9f061b1642c46138a95": {
-    "name": "Dhami",
+  "e8e99ca24d6a47e2acfe": {
+    "name": "dhami3",
     "description": null,
     "labels": {},
-    "reference_wav": "voices/store/b9f061b1642c46138a95/reference.wav",
+    "reference_wav": "voices/store/e8e99ca24d6a47e2acfe/reference.wav",
     "prompt_text": "",
     "control": "",
-    "seed": 42,
+    "seed": 44,
     "lora": null,
-    "denoised": false,
-    "cfg_value": 1.6,
+    "denoised": true,
+    "cfg_value": 1.5,
     "inference_timesteps": 10,
-    "created": 1797866115
+    "created": 1797924364
   }
 }
