@@ -355,6 +355,9 @@ def _finish_audio(wav: np.ndarray, sr: int, speed: float, opts: dict) -> tuple[n
     return np.clip(wav, -1.0, 1.0), sr
 
 
+REPEAT_RETRIES = int(os.environ.get("GOONJ_REPEAT_RETRIES", "2"))
+
+
 def _synth_nano(voice: dict, text: str, speed: float, seed: Optional[int], opts: dict) -> tuple[np.ndarray, int]:
     """Fast path: batched on the Nano-vLLM engine. Safe to call from many threads at once."""
     control = (opts.get("control") or voice.get("control") or "").strip()
@@ -370,6 +373,18 @@ def _synth_nano(voice: dict, text: str, speed: float, seed: Optional[int], opts:
         if voice.get("prompt_text"):
             payload["prompt_text"] = voice["prompt_text"]
     wav, sr = _nano_generate(payload)
+    # Repeat guard: when the model loops on a phrase the audio comes out far longer than the text
+    # needs (normal Hindi/English ~0.08 s per character). Redo that piece on another seed.
+    chars = max(1, len(text))
+    limit = max(3.0, chars * 0.08 * 2.2 + 1.0)
+    for k in range(1, REPEAT_RETRIES + 1):
+        if len(wav) / sr <= limit:
+            break
+        log.warning("repeat guard: %.1fs audio for %d chars (limit %.1fs) - retry %d on another seed", len(wav) / sr, chars, limit, k)
+        payload["seed"] = int(payload["seed"]) + 7919 * k
+        w2, sr2 = _nano_generate(payload)
+        if len(w2) / sr2 < len(wav) / sr:
+            wav, sr = w2, sr2
     return _finish_audio(wav, sr, speed, opts)
 
 
@@ -805,9 +820,26 @@ def _nano_generate(payload: dict) -> tuple[np.ndarray, int]:
 
 
 # ----------------------------------------------------------------- transcribe + denoise (reference audio tools)
+def _preload_cuda_libs() -> None:
+    """faster-whisper needs libcublas/libcudnn. They ship inside the venv (nvidia/*/lib) but are only on the
+    loader path once torch has initialised CUDA - which no longer happens at startup (lazy built-in model)."""
+    import ctypes
+    import glob
+    import site
+
+    for base in site.getsitepackages():
+        for sub in ("cublas", "cudnn"):
+            for so in sorted(glob.glob(os.path.join(base, "nvidia", sub, "lib", "lib*.so*"))):
+                try:
+                    ctypes.CDLL(so, mode=ctypes.RTLD_GLOBAL)
+                except OSError:
+                    pass
+
+
 def _get_asr():
     """Whisper large-v3 (int8 on GPU, ~2 GB). Handles Hindi well. Loaded on first use, dropped before training."""
     if _state.get("asr") is None:
+        _preload_cuda_libs()
         from faster_whisper import WhisperModel
 
         log.info("Loading ASR model (Whisper %s) ...", ASR_MODEL)
