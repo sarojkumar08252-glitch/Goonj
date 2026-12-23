@@ -79,3 +79,29 @@ export function summarize(value: string) {
   }, 0)
   return { script: pauses.length > 0 || styled > 0 || fades > 0, pauses: pauses.length, pauseSeconds: secs, styled, fades }
 }
+
+/** Put a short pause after every sentence and a longer one between paragraphs. Lines that already carry
+ *  pause tags are left alone, so running it twice does not stack tags. */
+export function autoPauses(value: string): string {
+  const paras = value.replace(/\r/g, "").split(/\n\s*\n/)
+  const out = paras.map((para) =>
+    para.split("\n").map((line) => {
+      if (!line.trim() || /\[pause/i.test(line) || /<break/i.test(line)) return line
+      // sentence end = . ? ! । (or …) followed by a space; the last sentence of the line gets no tag
+      return line.replace(/([.?!।…]+["”')\]]*)\s+(?=\S)/g, "$1 [pause 0.4] ")
+    }).join("\n"),
+  )
+  // between paragraphs: a longer pause at the end of the paragraph (unless it already ends in a tag)
+  return out.map((p, i) => (i < out.length - 1 && p.trim() && !/\]\s*$/.test(p) ? `${p.trimEnd()} [pause 0.8]` : p)).join("\n\n")
+}
+
+/** Lines that end with "!" and have no style yet get (Excited); lines that are a question get a friendly tone. */
+export function autoTone(value: string): string {
+  return value.split("\n").map((line) => {
+    const t = line.trim()
+    if (!t || STYLE_AT_START.test(line)) return line
+    const body = t.replace(/\s*\[(?:pause|fade)[^\]]*\]\s*$/i, "")
+    if (/!+["”')]*$/.test(body) && !/[?]/.test(body)) return `(Excited)${t}`
+    return line
+  }).join("\n")
+}

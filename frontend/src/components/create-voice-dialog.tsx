@@ -30,6 +30,7 @@ export function CreateVoiceDialog({
   const [denoise, setDenoise] = useState(false)
   const [transcribing, setTranscribing] = useState(false)
   const [asrLang, setAsrLang] = useState("")
+  const [asrNote, setAsrNote] = useState<{ ok: boolean; text: string } | null>(null)
   const [seed, setSeed] = useState(42)
   const [randomSeed, setRandomSeed] = useState(false)
   const [lastSeed, setLastSeed] = useState<number | null>(null)  // seed of the take you last heard (when Random is on)
@@ -85,19 +86,31 @@ export function CreateVoiceDialog({
     })
   }
 
-  async function transcribe() {
-    if (!file) return toast.error("Upload a recording first.")
+  // `auto` = runs by itself when a recording is chosen: the words are only filled in when Whisper is confident,
+  // because a wrong transcript makes the clone speak those words in the output.
+  async function transcribe(f: File | null = file, auto = false) {
+    if (!f) return toast.error("Upload a recording first.")
     const fd = new FormData()
-    fd.append("files", file)
+    fd.append("files", f)
     if (asrLang) fd.append("language", asrLang)
     setTranscribing(true)
+    setAsrNote(null)
     try {
-      const r = await api<{ text: string }>("/v1/voices/transcribe", { method: "POST", body: fd })
-      if (!r.text) return toast.error("Could not hear any speech in this recording.")
+      const r = await api<{ text: string; confidence: number; language: string }>("/v1/voices/transcribe", { method: "POST", body: fd })
+      if (!r.text) {
+        setAsrNote({ ok: false, text: "No speech heard in this recording." })
+        return auto ? undefined : toast.error("Could not hear any speech in this recording.")
+      }
+      const pct = Math.round(r.confidence * 100)
+      if (auto && r.confidence < 0.8) {
+        setAsrNote({ ok: false, text: `Not filled in automatically — only ${pct}% sure of the words (${r.language}). Click “Transcribe recording” and fix any mistakes, or leave the transcript empty.` })
+        return
+      }
       setTranscript(r.text)
-      toast.success("Transcribed — check the words and fix any mistakes")
+      setAsrNote({ ok: r.confidence >= 0.8, text: `Transcribed automatically (${r.language}, ${pct}% sure). Read it once and fix any wrong word — or clear it to clone without a transcript.` })
+      if (!auto) toast.success("Transcribed — check the words and fix any mistakes")
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Transcribe failed")
+      if (!auto) toast.error(e instanceof Error ? e.message : "Transcribe failed")
     } finally {
       setTranscribing(false)
     }
@@ -166,12 +179,12 @@ export function CreateVoiceDialog({
           </TabsContent>
           <TabsContent value="clone" className="mt-5 space-y-4">
             <Field label="Recording" hint="Your own voice or a speaker who consented. 5–30 s, clean, no background noise.">
-              <Input type="file" accept="audio/*" className={fileCls} onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
+              <Input type="file" accept="audio/*" className={fileCls} onChange={(e) => { const f = e.target.files?.[0] ?? null; setFile(f); setTranscript(""); setAsrNote(null); if (f) void transcribe(f, true) }} />
             </Field>
             <Field label="Transcript of the recording" hint="Only the words spoken INSIDE the uploaded recording — not the text you want to generate. Must match the audio exactly, or leave it empty. A wrong transcript makes the clone ramble or run long.">
               <Textarea rows={3} className="rounded-2xl" value={transcript} onChange={(e) => setTranscript(e.target.value)} />
               <div className="flex items-center gap-2">
-                <Button type="button" variant="outline" size="sm" className="rounded-full" disabled={!file || transcribing} onClick={transcribe}>
+                <Button type="button" variant="outline" size="sm" className="rounded-full" disabled={!file || transcribing} onClick={() => transcribe()}>
                   {transcribing ? <Loader2 className="size-3.5 animate-spin" /> : <AudioLines className="size-3.5" />}
                   {transcribing ? "Listening…" : "Transcribe recording"}
                 </Button>
@@ -181,6 +194,7 @@ export function CreateVoiceDialog({
                   <option value="en">English</option>
                 </select>
               </div>
+              {asrNote && <p className={`text-xs ${asrNote.ok ? "text-muted-foreground" : "text-amber-600"}`}>{asrNote.text}</p>}
             </Field>
             <div className="flex items-start justify-between gap-4 rounded-2xl border p-3">
               <div className="space-y-0.5">

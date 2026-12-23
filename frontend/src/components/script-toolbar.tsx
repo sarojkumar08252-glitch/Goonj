@@ -1,6 +1,7 @@
-import { Eraser } from "lucide-react"
+import { Eraser, Sparkles, Undo2 } from "lucide-react"
+import { useState } from "react"
 import { Button } from "@/components/ui/button"
-import { applyStyle, clearStyles, insertAt, type Edit } from "@/lib/script"
+import { applyStyle, autoPauses, autoTone, clearStyles, insertAt, type Edit } from "@/lib/script"
 
 type Chip = { label: string; hint?: string }
 const PAUSES: (Chip & { text: string })[] = [
@@ -42,6 +43,14 @@ export function ScriptToolbar({
     const { value, start, end } = getSelection()
     onEdit(f(value, start, end))
   }
+  const [undo, setUndo] = useState<string | null>(null)
+  const auto = (f: (v: string) => string) => () => {
+    const { value } = getSelection()
+    const next = f(value)
+    if (next === value) return
+    setUndo(value)
+    onEdit({ value: next, start: next.length, end: next.length })
+  }
   const style = (c: Chip) => (
     <Button key={c.label} type="button" variant="outline" size="sm" className={chip} onMouseDown={keep}
       onClick={run((v, s, e) => applyStyle(v, s, e, c.label))}>{c.label}</Button>
@@ -49,6 +58,16 @@ export function ScriptToolbar({
 
   return (
     <div className="space-y-3 rounded-2xl border bg-muted/40 p-3">
+      <Group title="Automatic (whole script)">
+        <Button type="button" variant="outline" size="sm" className={chip} title="Short pause after every sentence, longer between paragraphs" onMouseDown={keep}
+          onClick={auto(autoPauses)}><Sparkles className="size-3" /> Add pauses</Button>
+        <Button type="button" variant="outline" size="sm" className={chip} title="Lines ending with ! get the Excited tone" onMouseDown={keep}
+          onClick={auto(autoTone)}><Sparkles className="size-3" /> Add tone from “!”</Button>
+        {undo !== null && (
+          <Button type="button" variant="ghost" size="sm" className={`${chip} text-muted-foreground`} onMouseDown={keep}
+            onClick={() => { onEdit({ value: undo, start: undo.length, end: undo.length }); setUndo(null) }}><Undo2 className="size-3" /> Undo</Button>
+        )}
+      </Group>
       <Group title="Pauses (at cursor)">
         {PAUSES.map((p) => (
           <Button key={p.label} type="button" variant="outline" size="sm" className={chip} title={p.hint} onMouseDown={keep}

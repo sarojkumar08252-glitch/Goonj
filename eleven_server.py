@@ -24,6 +24,7 @@ Run:
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -851,8 +852,9 @@ def _get_asr():
     return _state["asr"]
 
 
-def transcribe_path(path: str, language: Optional[str] = None) -> str:
-    """Runs on the GPU thread. `language` = ISO code like 'hi'/'en'; None = auto-detect."""
+def transcribe_path(path: str, language: Optional[str] = None) -> dict:
+    """Runs on the GPU thread. `language` = ISO code like 'hi'/'en'; None = auto-detect.
+    Returns text plus how sure Whisper was, so the UI can warn before a doubtful transcript is used."""
     import librosa
     import soundfile as sf
 
@@ -862,10 +864,27 @@ def transcribe_path(path: str, language: Optional[str] = None) -> str:
     if sr != 16000:
         audio = librosa.resample(audio, orig_sr=sr, target_sr=16000)
     _state["gpu_used"] = time.time()
-    segs, _ = _get_asr().transcribe(audio, language=language or None, beam_size=5, condition_on_previous_text=False)
-    text = " ".join(s.text.strip() for s in segs).strip()
+    asr = _get_asr()
+
+    def run(lang):
+        segs, info = asr.transcribe(audio, language=lang, beam_size=5, condition_on_previous_text=False)
+        segs = list(segs)
+        text = " ".join(x.text.strip() for x in segs).strip()
+        # mean token probability across segments (1.0 = certain), weighted by segment length
+        w = [max(0.1, x.end - x.start) for x in segs]
+        conf = float(sum(math.exp(x.avg_logprob) * wi for x, wi in zip(segs, w)) / sum(w)) if segs else 0.0
+        return text, info, conf
+
+    text, info, conf = run(language or None)
+    lang = language or info.language
+    if not language and lang == "ur":
+        # Hindi speech is very often detected as Urdu, which writes it in Arabic script - the clone model reads
+        # Devanagari, so redo it as Hindi.
+        text, info, conf = run("hi")
+        lang = "hi"
     _state["gpu_used"] = time.time()
-    return text
+    return {"text": text, "language": lang, "confidence": round(conf, 2),
+            "language_probability": round(float(getattr(info, "language_probability", 1.0)), 2)}
 
 
 def denoise_inplace(path: str) -> None:
@@ -1522,11 +1541,11 @@ async def transcribe_voice(
         p = Path(tmp) / "in.wav"
         sf.write(str(p), wav, 48000, subtype="PCM_16")
         try:
-            text = await asyncio.get_running_loop().run_in_executor(_gpu_pool, transcribe_path, str(p), (language or "").strip().lower()[:8] or None)
+            res = await asyncio.get_running_loop().run_in_executor(_gpu_pool, transcribe_path, str(p), (language or "").strip().lower()[:8] or None)
         except Exception as e:  # noqa: BLE001
             log.exception("transcribe failed")
             raise _err(500, "transcribe_failed", str(e)[:300])
-    return {"text": text, "seconds": round(len(wav) / 48000, 1)}
+    return {**res, "seconds": round(len(wav) / 48000, 1)}
 
 
 @app.post("/v1/voices/preview")
