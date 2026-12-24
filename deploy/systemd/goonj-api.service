@@ -1,0 +1,17 @@
+[Unit]
+Description=Goonj API (ElevenLabs-compatible TTS) + Nano fast engine
+After=network-online.target nvidia-persistenced.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/VoxCPM
+ExecStart=/root/VoxCPM/start_eleven.sh
+Restart=always
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=30
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

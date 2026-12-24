@@ -1,0 +1,15 @@
+[Unit]
+Description=Goonj web UI (Vite)
+After=network-online.target goonj-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/VoxCPM
+ExecStart=/root/VoxCPM/start_ui.sh
+Restart=always
+RestartSec=5
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

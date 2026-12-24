@@ -102,3 +102,12 @@ so it cannot be read out in the generated audio. To use it, send `use_transcript
 The server first transcribes the recording with Whisper and compares it with `prompt_text`; below
 `GOONJ_TRANSCRIPT_MIN_MATCH` (default 0.85) the transcript is ignored and the response says why
 (`transcript.message` on add, `x-transcript-*` headers on preview). Hindi must be in Devanagari to match.
+
+## Run as services (start on boot, restart on crash)
+
+    cp deploy/systemd/goonj-*.service /etc/systemd/system/
+    systemctl daemon-reload && systemctl enable --now goonj-api goonj-ui
+
+Logs: `journalctl -u goonj-api -f` or the Usage page. Do not also start `./start_eleven.sh` by hand while enabled.
+Migrated 2026-12-24 to a new server: NVIDIA driver 580 (`apt install nvidia-driver-580`), `ffmpeg`, `python3.12-venv`,
+Node 20 in /root/node, `uv sync` then `uv pip install -r <old freeze>` to pin torch 2.6.0+cu124, `scripts/setup_nano.sh`.
