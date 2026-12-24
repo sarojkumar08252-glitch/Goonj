@@ -93,3 +93,12 @@ scripts/setup_nano.sh          # creates /root/nanovllm_trial/.venv (override wi
   Requests with room ambience (random every time) and previews are never cached. Cached answers still count in usage.
 - Training stops the engine first and starts it again afterwards, like the built-in model.
 - Per-request `inference_timesteps` is fixed at engine start (`GOONJ_NANO_TIMESTEPS`, default 10) and `normalize` is not applied on this path.
+
+## Cloning with a transcript
+
+By default a voice is cloned from the recording alone: the transcript is stored but never sent to the model,
+so it cannot be read out in the generated audio. To use it, send `use_transcript=true` together with
+`prompt_text` (`/v1/voices/add` and `/v1/voices/preview`, or the switch in the Create voice dialog).
+The server first transcribes the recording with Whisper and compares it with `prompt_text`; below
+`GOONJ_TRANSCRIPT_MIN_MATCH` (default 0.85) the transcript is ignored and the response says why
+(`transcript.message` on add, `x-transcript-*` headers on preview). Hindi must be in Devanagari to match.

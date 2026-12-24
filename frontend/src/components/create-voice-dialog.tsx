@@ -23,6 +23,7 @@ export function CreateVoiceDialog({
   const [name, setName] = useState("")
   const [control, setControl] = useState("")
   const [transcript, setTranscript] = useState("")
+  const [useTranscript, setUseTranscript] = useState(false)   // off = clone from the recording alone (safest)
   const [file, setFile] = useState<File | null>(null)
   const [saving, setSaving] = useState(false)
 
@@ -42,7 +43,7 @@ export function CreateVoiceDialog({
   // A preview belongs to the inputs it was made from: drop it when they change or the dialog closes.
   useEffect(() => {
     setPreviewUrl((old) => { if (old) URL.revokeObjectURL(old); return null })
-  }, [mode, control, transcript, file, lora, denoise, seed, randomSeed, cfg, open])
+  }, [mode, control, transcript, useTranscript, file, lora, denoise, seed, randomSeed, cfg, open])
 
   useEffect(() => {
     if (!open) return
@@ -66,6 +67,7 @@ export function CreateVoiceDialog({
       fd.append("files", file as File)
       if (denoise) fd.append("denoise", "true")
       if (transcript.trim()) fd.append("prompt_text", transcript.trim())
+      if (useTranscript && transcript.trim()) fd.append("use_transcript", "true")
       if (control.trim()) fd.append("control", control.trim())
     }
     return fd
@@ -129,6 +131,7 @@ export function CreateVoiceDialog({
         const d = await res.json().catch(() => null)
         throw new Error(d?.detail?.message ?? `Preview failed (${res.status})`)
       }
+      if (res.headers.get("x-transcript-used") === "0") toast.warning(res.headers.get("x-transcript-note") || "Transcript did not match the recording, so it was not used.", { duration: 12000 })
       const blob = await res.blob()
       setPreviewUrl((old) => { if (old) URL.revokeObjectURL(old); return URL.createObjectURL(blob) })
       setLastSeed(useSeed)
@@ -146,9 +149,10 @@ export function CreateVoiceDialog({
     fd.append("name", name.trim())
     setSaving(true)
     try {
-      const r = await api<{ voice_id: string }>("/v1/voices/add", { method: "POST", body: fd })
-      toast.success("Voice saved")
-      setName(""); setControl(""); setTranscript(""); setFile(null); setDenoise(false); setLastSeed(null)
+      const r = await api<{ voice_id: string; transcript?: { used: boolean; message: string } }>("/v1/voices/add", { method: "POST", body: fd })
+      if (r.transcript && !r.transcript.used) toast.warning(r.transcript.message, { duration: 12000 })
+      else toast.success("Voice saved")
+      setName(""); setControl(""); setTranscript(""); setUseTranscript(false); setFile(null); setDenoise(false); setLastSeed(null)
       await refresh()
       onOpenChange(false)
       onCreated?.(r.voice_id)
@@ -181,7 +185,7 @@ export function CreateVoiceDialog({
             <Field label="Recording" hint="Your own voice or a speaker who consented. 5–30 s, clean, no background noise.">
               <Input type="file" accept="audio/*" className={fileCls} onChange={(e) => { const f = e.target.files?.[0] ?? null; setFile(f); setTranscript(""); setAsrNote(null); if (f) void transcribe(f, true) }} />
             </Field>
-            <Field label="Transcript of the recording" hint="Only the words spoken INSIDE the uploaded recording — not the text you want to generate. Must match the audio exactly, or leave it empty. A wrong transcript makes the clone ramble or run long.">
+            <Field label="Transcript of the recording" hint="Optional. Only the words spoken INSIDE the uploaded recording — not the text you want to generate. It is used only if you switch on “Use the transcript” below and it matches the recording.">
               <Textarea rows={3} className="rounded-2xl" value={transcript} onChange={(e) => setTranscript(e.target.value)} />
               <div className="flex items-center gap-2">
                 <Button type="button" variant="outline" size="sm" className="rounded-full" disabled={!file || transcribing} onClick={() => transcribe()}>
@@ -194,6 +198,13 @@ export function CreateVoiceDialog({
                   <option value="en">English</option>
                 </select>
               </div>
+              <label className="flex items-start gap-2 pt-1 text-xs">
+                <Switch checked={useTranscript} onCheckedChange={setUseTranscript} disabled={!transcript.trim()} />
+                <span>
+                  <span className="font-medium">Use the transcript to clone (advanced)</span>
+                  <span className="block text-muted-foreground">Off (recommended): the voice is cloned from the recording alone and the transcript is never spoken. On: the server first listens to the recording and uses your transcript only if it matches it.</span>
+                </span>
+              </label>
               {asrNote && <p className={`text-xs ${asrNote.ok ? "text-muted-foreground" : "text-amber-600"}`}>{asrNote.text}</p>}
             </Field>
             <div className="flex items-start justify-between gap-4 rounded-2xl border p-3">
@@ -203,7 +214,7 @@ export function CreateVoiceDialog({
               </div>
               <Switch checked={denoise} onCheckedChange={setDenoise} />
             </div>
-            <Field label="Default style (optional)" hint="Ignored when a transcript is given.">
+            <Field label="Default style (optional)" hint="Ignored when the transcript is used for cloning.">
               <Input className="h-11 rounded-full" value={control} onChange={(e) => setControl(e.target.value)} />
             </Field>
           </TabsContent>

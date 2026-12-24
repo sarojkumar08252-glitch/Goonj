@@ -68,7 +68,7 @@ open("out.mp3", "wb").write(r.content)`
 const audio = await res.blob();`
   const clone = `# Clone: upload a recording once, get a voice_id
 curl -X POST ${API_PUBLIC}/v1/voices/add -H "xi-api-key: YOUR_API_KEY" \\
-  -F name="Narrator" -F "files=@recording.wav" -F prompt_text="exact words spoken in the recording"
+  -F name="Narrator" -F "files=@recording.wav" -F prompt_text="exact words spoken in the recording" -F use_transcript=true
 
 # Design: no audio, just a description
 curl -X POST ${API_PUBLIC}/v1/voices/add -H "xi-api-key: YOUR_API_KEY" \\

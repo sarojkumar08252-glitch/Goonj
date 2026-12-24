@@ -356,6 +356,41 @@ def _finish_audio(wav: np.ndarray, sr: int, speed: float, opts: dict) -> tuple[n
     return np.clip(wav, -1.0, 1.0), sr
 
 
+def _prompt_of(voice: dict) -> str:
+    """The transcript of the recording, ONLY when the voice was set to use it (and it matched the audio when
+    saved). Otherwise cloning runs from the recording alone, which cannot read the transcript out in the output."""
+    return (voice.get("prompt_text") or "") if voice.get("use_transcript") else ""
+
+
+def _norm_text(t: str) -> str:
+    import unicodedata
+
+    t = unicodedata.normalize("NFKC", t or "").lower()
+    return "".join(ch for ch in t if ch.isalnum())
+
+
+TRANSCRIPT_MIN_MATCH = float(os.environ.get("GOONJ_TRANSCRIPT_MIN_MATCH", "0.85"))
+
+
+async def _check_transcript(ref_path: str, transcript: str) -> dict:
+    """Listen to the recording and compare it with the transcript the user typed. Returns
+    {ok, match (0-1), heard, message}. A transcript that does not match makes the model speak it aloud."""
+    import difflib
+
+    try:
+        res = await asyncio.get_running_loop().run_in_executor(_gpu_pool, transcribe_path, ref_path, None)
+    except Exception as e:  # noqa: BLE001
+        log.exception("transcript check failed")
+        return {"ok": False, "match": 0.0, "heard": "", "message": f"Could not check the transcript ({str(e)[:80]}), so it was not used."}
+    a, b = _norm_text(res["text"]), _norm_text(transcript)
+    match = difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() if a and b else 0.0
+    ok = match >= TRANSCRIPT_MIN_MATCH
+    msg = (f"Transcript matches the recording ({round(match * 100)}%)." if ok else
+           f"Transcript matches the recording only {round(match * 100)}% (needs {round(TRANSCRIPT_MIN_MATCH * 100)}%), so it was NOT used - "
+           "the voice is cloned from the recording alone. Fix the transcript to the exact spoken words (same script) to use it.")
+    return {"ok": ok, "match": round(match, 2), "heard": res["text"], "message": msg}
+
+
 REPEAT_RETRIES = int(os.environ.get("GOONJ_REPEAT_RETRIES", "2"))
 
 
@@ -363,7 +398,7 @@ def _synth_nano(voice: dict, text: str, speed: float, seed: Optional[int], opts:
     """Fast path: batched on the Nano-vLLM engine. Safe to call from many threads at once."""
     spoken_chars = len(text)   # the style prefix below is not spoken: measure the repeat guard on the real text
     control = (opts.get("control") or voice.get("control") or "").strip()
-    if control and not voice.get("prompt_text"):
+    if control and not _prompt_of(voice):
         text = f"({re.sub(r'[()（）]', '', control)}){text}"
     payload: dict = {
         "text": text,
@@ -372,8 +407,8 @@ def _synth_nano(voice: dict, text: str, speed: float, seed: Optional[int], opts:
     }
     if voice.get("reference_wav"):
         payload["ref_path"] = voice["reference_wav"]
-        if voice.get("prompt_text"):
-            payload["prompt_text"] = voice["prompt_text"]
+        if _prompt_of(voice):
+            payload["prompt_text"] = _prompt_of(voice)
     wav, sr = _nano_generate(payload)
     # Repeat guard: when the model loops on a phrase the audio comes out far longer than the text
     # needs (normal Hindi/English ~0.08 s per character). Redo that piece on another seed.
@@ -430,11 +465,11 @@ def _synth_builtin(voice: dict, text: str, speed: float, seed: Optional[int], op
     ref = voice.get("reference_wav")
     if ref:
         kwargs["reference_wav_path"] = ref
-        if voice.get("prompt_text"):
+        if _prompt_of(voice):
             kwargs["prompt_wav_path"] = ref
-            kwargs["prompt_text"] = voice["prompt_text"]
+            kwargs["prompt_text"] = _prompt_of(voice)
     control = (opts.get("control") or voice.get("control") or "").strip()
-    if control and not voice.get("prompt_text"):
+    if control and not _prompt_of(voice):
         control = re.sub(r"[()（）]", "", control)
         kwargs["text"] = f"({control}){text}"
     wav = np.asarray(model.generate(**kwargs), dtype=np.float32)
@@ -1555,6 +1590,7 @@ async def preview_voice(
     files: Optional[List[UploadFile]] = File(None),
     control: Optional[str] = Form(None),
     prompt_text: Optional[str] = Form(None),
+    use_transcript: bool = Form(False),      # clone with the transcript (only if it matches the recording)
     seed: Optional[int] = Form(None),
     cfg_value: Optional[float] = Form(None, ge=1.0, le=3.0),   # guidance strength (default 1.5)
     speed: float = Form(1.0),
@@ -1577,6 +1613,7 @@ async def preview_voice(
         text=text, seed=seed if seed is not None else 42, lora=(lora or None),
         voice_settings=VoiceSettings(speed=speed, ambience=ambience, ambience_db=ambience_db, fade_out=fade_out, cfg_value=cfg_value),
     )
+    extra: dict = {}
     with tempfile.TemporaryDirectory(prefix="goonj_preview_") as tmp:  # deleted even on errors
         voice = {"reference_wav": None, "prompt_text": "", "control": (control or "").strip(), "seed": body.seed}
         if len(wav):
@@ -1587,8 +1624,13 @@ async def preview_voice(
             if denoise:
                 await _denoise_file(str(ref))
             voice.update(reference_wav=str(ref), prompt_text=(prompt_text or "").strip())
+            if use_transcript and voice["prompt_text"]:
+                chk = await _check_transcript(str(ref), voice["prompt_text"])
+                voice["use_transcript"] = chk["ok"]
+                extra = {"x-transcript-used": "1" if chk["ok"] else "0", "x-transcript-match": str(chk["match"]),
+                         "x-transcript-note": chk["message"].encode("ascii", "replace").decode()}
         audio, mime, rid = await _run_tts_voice(voice, "preview", body, output_format)
-    return Response(audio, media_type=mime, headers={"request-id": rid})
+    return Response(audio, media_type=mime, headers={"request-id": rid, **extra})
 
 
 @app.post("/v1/voices/add")
@@ -1598,6 +1640,7 @@ async def add_voice(
     description: Optional[str] = Form(None),
     labels: Optional[str] = Form(None),
     prompt_text: Optional[str] = Form(None),  # extension: exact transcript of the sample -> best cloning
+    use_transcript: bool = Form(False),       # extension: clone with the transcript (checked against the recording first)
     control: Optional[str] = Form(None),      # extension: default style instruction
     seed: Optional[int] = Form(None),
     cfg_value: Optional[float] = Form(None, ge=1.0, le=3.0),  # extension: guidance strength saved with the voice
@@ -1637,12 +1680,18 @@ async def add_voice(
             except Exception:
                 shutil.rmtree(vdir, ignore_errors=True)
                 raise
+    transcript_info = None
+    use_tr = False
+    if parts and use_transcript and (prompt_text or "").strip():
+        transcript_info = await _check_transcript(str(ref), (prompt_text or "").strip())
+        use_tr = transcript_info["ok"]
     entry = {
         "name": name.strip(),
         "description": description,
         "labels": lab,
         "reference_wav": str(ref) if parts else None,
         "prompt_text": (prompt_text or "").strip() if parts else "",
+        "use_transcript": use_tr,
         "control": (control or "").strip(),
         "seed": seed if seed is not None else 42,
         "lora": lora or None,
@@ -1656,7 +1705,10 @@ async def add_voice(
         _state["voices"][vid] = entry
         save_voices()
     log.info("saved %s voice %s (%s), %.1fs reference", "clone" if parts else "design", vid, entry["name"], len(wav) / 48000)
-    return {"voice_id": vid, "requires_verification": False}
+    out = {"voice_id": vid, "requires_verification": False}
+    if transcript_info:
+        out["transcript"] = {"used": use_tr, "match": transcript_info["match"], "message": transcript_info["message"]}
+    return out
 
 
 @app.delete("/v1/voices/{voice_id}")
@@ -1686,6 +1738,7 @@ def _voice_json(vid: str, v: dict) -> dict:
         "type": "clone" if v.get("reference_wav") else ("finetuned" if v.get("lora") else "design"),
         "control": v.get("control") or "",
         "has_transcript": bool(v.get("prompt_text")),
+        "use_transcript": bool(v.get("use_transcript")),
         "seed": v.get("seed"),
         "lora": v.get("lora"),
     }
