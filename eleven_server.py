@@ -50,6 +50,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingRes
 from pydantic import BaseModel, Field
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+from translit_hi import frame_name, to_devanagari  # noqa: E402
+
 log = logging.getLogger("goonj.eleven")
 # Same lines also go to a file that survives restarts (shown on the Usage page): usage/server.log, 5 MB x 3 files.
 LOG_FILE = Path(os.environ.get("GOONJ_LOG_FILE", Path(__file__).resolve().parent / "usage" / "server.log"))
@@ -1100,6 +1102,8 @@ class VoiceSettings(BaseModel):
     fade_out: Optional[float] = Field(default=0.0, ge=0.0, le=10.0)    # seconds: fade the end of the whole audio to silence
     cfg_value: Optional[float] = Field(default=None, ge=1.0, le=3.0)
     inference_timesteps: Optional[int] = Field(default=None, ge=1, le=50)
+    devanagari: Optional[bool] = False                                 # write Roman words in Devanagari before speaking (names sound clearer)
+    name_sentence: Optional[bool] = False                              # a bare short name is spoken inside 'नमस्ते <name> जी।' (adds that greeting to the audio)
     quality_gate: Optional[bool] = False                               # listen to each piece with Whisper, redo it on another seed if the words are wrong
     quality_retries: Optional[int] = Field(default=None, ge=1, le=5)
 
@@ -1150,6 +1154,10 @@ async def _run_tts_voice(voice: dict, voice_id: str, body: TTSRequest, output_fo
         }
         if vs else {"lora": body.lora}
     )
+    if vs and vs.name_sentence:
+        text = frame_name(text)
+    if vs and vs.devanagari:
+        text = to_devanagari(text)
     rid = uuid.uuid4().hex[:16]
     t0 = time.time()
     key = None if voice_id == "preview" else _cache_key(voice, text, float(speed), body.seed, opts, output_format)

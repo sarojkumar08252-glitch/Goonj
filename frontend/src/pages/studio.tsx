@@ -33,6 +33,8 @@ export default function Studio() {
   const [fadeOut, setFadeOut] = useState(0)
   const [cfg, setCfg] = useState(1.5)
   const [qualityGate, setQualityGate] = useState(false)
+  const [devanagari, setDevanagari] = useState(false)
+  const [nameSentence, setNameSentence] = useState(false)
   const [steps, setSteps] = useState(10)
   const [fmt, setFmt] = useState<"mp3" | "wav">(localStorage.getItem("goonj_format") === "wav" ? "wav" : "mp3")
   const [audioExt, setAudioExt] = useState<"mp3" | "wav">("mp3")
@@ -80,6 +82,8 @@ export default function Studio() {
     if (fadeOut > 0) vs.fade_out = fadeOut
     if (cfg !== 1.5) vs.cfg_value = cfg
     if (qualityGate) vs.quality_gate = true
+    if (devanagari) vs.devanagari = true
+    if (nameSentence) vs.name_sentence = true
     if (steps !== 10) vs.inference_timesteps = steps
     const body: Record<string, unknown> = { text, voice_settings: vs, seed: randomSeed ? Math.floor(Math.random() * 2 ** 32) : seed }
     setBusy(true)
@@ -184,6 +188,12 @@ export default function Studio() {
             <details className="rounded-2xl border px-4 py-3">
               <summary className="cursor-pointer list-none text-sm font-medium">Advanced</summary>
               <div className="mt-5 space-y-5">
+                <Field label="Write Roman words in Devanagari" hint="Names and words typed in English letters (Abhinav) are converted to Devanagari (अभिनव) before speaking. Best-guess spelling for unusual names - check the text with Preview if a name sounds off.">
+                  <div className="flex items-center gap-2 text-sm">Off <Switch checked={devanagari} onCheckedChange={setDevanagari} /> On</div>
+                </Field>
+                <Field label="Name inside a greeting" hint="A very short text (a bare name) is spoken as 'नमस्ते <name> जी।'. Names come out much clearer, but the audio then contains the greeting too.">
+                  <div className="flex items-center gap-2 text-sm">Off <Switch checked={nameSentence} onCheckedChange={setNameSentence} /> On</div>
+                </Field>
                 <Field label="Quality check (slower)" hint="Listens to each line with Whisper and redoes it on another seed when the words come out wrong (names, mumbling, repeats). Turn on only when the audio is not good - it makes a request about 2-4x slower.">
                   <div className="flex items-center gap-2 text-sm">Off <Switch checked={qualityGate} onCheckedChange={setQualityGate} /> On</div>
                 </Field>

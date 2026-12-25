@@ -114,3 +114,6 @@ Node 20 in /root/node, `uv sync` then `uv pip install -r <old freeze>` to pin to
 
 ## Quality gate (opt-in)
 Send `voice_settings.quality_gate=true` (Studio: Advanced > Quality check). Each spoken piece is transcribed with Whisper and compared to the text; below `GOONJ_GATE_MIN_MATCH` (0.92) it is redone on another seed, up to `quality_retries` (default `GOONJ_GATE_RETRIES`=2), keeping the best take. Slower (about 2-4x); off by default.
+
+## Roman -> Devanagari and name greeting (opt-in)
+`voice_settings.devanagari=true` writes Roman words in Devanagari before speaking (`translit_hi.py`: rules plus a dictionary of common names; markup like [pause] and (style) is untouched). `voice_settings.name_sentence=true` speaks a bare short text (<= 3 words) as "नमस्ते <name> जी।". Both are off by default and combine with `quality_gate`.

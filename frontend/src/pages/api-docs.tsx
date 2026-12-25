@@ -37,6 +37,8 @@ const SETTINGS: [string, string, string][] = [
   ["ambience / ambience_db", "bool / −45 … −10", "Quiet room tone under the voice, relative to the voice level."],
   ["cfg_value", "1.0 – 3.0", "Guidance strength."],
   ["inference_timesteps", "1 – 50", "Quality vs. speed."],
+  ["devanagari", "bool", "Opt-in. Roman (English-letter) words are written in Devanagari before speaking, e.g. Abhinav → अभिनव. Rule-based best guess; known names are exact. [tags] and (style) markup are left alone."],
+  ["name_sentence", "bool", "Opt-in. A bare short text (up to 3 words) is spoken as “नमस्ते <text> जी।”. Much clearer names, but the audio contains the greeting."],
   ["quality_gate / quality_retries", "bool / 1 – 5", "Opt-in. Whisper listens to each piece and redoes it on another seed (up to quality_retries, default 2) when the words do not match. Slower; use when names or words come out wrong."],
   ["stability, similarity_boost, style", "—", "Accepted for ElevenLabs compatibility; no effect."],
 ]
