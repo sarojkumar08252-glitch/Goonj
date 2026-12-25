@@ -111,3 +111,6 @@ The server first transcribes the recording with Whisper and compares it with `pr
 Logs: `journalctl -u goonj-api -f` or the Usage page. Do not also start `./start_eleven.sh` by hand while enabled.
 Migrated 2026-12-24 to a new server: NVIDIA driver 580 (`apt install nvidia-driver-580`), `ffmpeg`, `python3.12-venv`,
 Node 20 in /root/node, `uv sync` then `uv pip install -r <old freeze>` to pin torch 2.6.0+cu124, `scripts/setup_nano.sh`.
+
+## Quality gate (opt-in)
+Send `voice_settings.quality_gate=true` (Studio: Advanced > Quality check). Each spoken piece is transcribed with Whisper and compared to the text; below `GOONJ_GATE_MIN_MATCH` (0.92) it is redone on another seed, up to `quality_retries` (default `GOONJ_GATE_RETRIES`=2), keeping the best take. Slower (about 2-4x); off by default.

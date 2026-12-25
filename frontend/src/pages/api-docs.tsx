@@ -37,6 +37,7 @@ const SETTINGS: [string, string, string][] = [
   ["ambience / ambience_db", "bool / −45 … −10", "Quiet room tone under the voice, relative to the voice level."],
   ["cfg_value", "1.0 – 3.0", "Guidance strength."],
   ["inference_timesteps", "1 – 50", "Quality vs. speed."],
+  ["quality_gate / quality_retries", "bool / 1 – 5", "Opt-in. Whisper listens to each piece and redoes it on another seed (up to quality_retries, default 2) when the words do not match. Slower; use when names or words come out wrong."],
   ["stability, similarity_boost, style", "—", "Accepted for ElevenLabs compatibility; no effect."],
 ]
 const SCRIPT_EXAMPLE = `(Excited, higher pitch)Namaste doston! Aaj ka din bahut khaas hai. [pause 0.5] Taiyaar ho?

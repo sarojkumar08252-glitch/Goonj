@@ -26,7 +26,9 @@ import json
 import logging
 import math
 import os
+import difflib
 import re
+import unicodedata
 import subprocess
 import sys
 import time
@@ -391,11 +393,49 @@ async def _check_transcript(ref_path: str, transcript: str) -> dict:
     return {"ok": ok, "match": round(match, 2), "heard": res["text"], "message": msg}
 
 
+# ----------------------------------------------------------------- optional quality gate (opt-in per request)
+GATE_MIN_MATCH = float(os.environ.get("GOONJ_GATE_MIN_MATCH", "0.92"))
+GATE_RETRIES = int(os.environ.get("GOONJ_GATE_RETRIES", "2"))
+_asr_lock = threading.Lock()
+
+
+def _script_of(text: str) -> str:
+    dev = sum(1 for c in text if "\u0900" <= c <= "\u097f")
+    lat = sum(1 for c in text if c.isascii() and c.isalpha())
+    return "hi" if dev > lat else "en"
+
+
+def _gate_norm(t: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKC", t).casefold() if c.isalnum())
+
+
+def _gate_score(wav: np.ndarray, sr: int, text: str) -> tuple[float, str]:
+    """Whisper listens to the audio; returns how closely the heard words match the intended text (0..1)."""
+    import librosa
+
+    audio = np.asarray(wav, dtype=np.float32)
+    if sr != 16000:
+        audio = librosa.resample(audio, orig_sr=sr, target_sr=16000)
+    audio = np.concatenate([audio, np.zeros(max(0, 16000 * 3 - len(audio)), dtype=np.float32)])  # very short clips confuse Whisper
+    lang = _script_of(text)
+    with _asr_lock:
+        asr = _get_asr()
+        segs, _ = asr.transcribe(audio, language=lang, beam_size=5, condition_on_previous_text=False)
+        heard = " ".join(x.text.strip() for x in segs).strip()
+    a, b = _gate_norm(heard), _gate_norm(text)
+    if not b:
+        return 1.0, heard
+    if not a:
+        return 0.0, heard
+    return round(difflib.SequenceMatcher(None, a, b, autojunk=False).ratio(), 3), heard
+
+
 REPEAT_RETRIES = int(os.environ.get("GOONJ_REPEAT_RETRIES", "2"))
 
 
 def _synth_nano(voice: dict, text: str, speed: float, seed: Optional[int], opts: dict) -> tuple[np.ndarray, int]:
     """Fast path: batched on the Nano-vLLM engine. Safe to call from many threads at once."""
+    spoken_text = text
     spoken_chars = len(text)   # the style prefix below is not spoken: measure the repeat guard on the real text
     control = (opts.get("control") or voice.get("control") or "").strip()
     if control and not _prompt_of(voice):
@@ -422,7 +462,30 @@ def _synth_nano(voice: dict, text: str, speed: float, seed: Optional[int], opts:
         w2, sr2 = _nano_generate(payload)
         if len(w2) / sr2 < len(wav) / sr:
             wav, sr = w2, sr2
+    if opts.get("quality_gate") and sum(c.isalnum() for c in spoken_text) >= 2:
+        wav, sr = _quality_gate(payload, wav, sr, spoken_text, int(opts.get("quality_retries") or GATE_RETRIES))
     return _finish_audio(wav, sr, speed, opts)
+
+
+def _quality_gate(payload: dict, wav: np.ndarray, sr: int, spoken_text: str, retries: int) -> tuple[np.ndarray, int]:
+    """Keep the best of up to 1+retries takes: stop as soon as Whisper hears the intended words."""
+    try:
+        best = (wav, sr)
+        best_score, heard = _gate_score(wav, sr, spoken_text)
+        first = best_score
+        k = 0
+        while best_score < GATE_MIN_MATCH and k < retries:
+            k += 1
+            payload["seed"] = int(payload["seed"]) + 104729 * k
+            w2, sr2 = _nano_generate(payload)
+            s2, heard = _gate_score(w2, sr2, spoken_text)
+            if s2 > best_score:
+                best, best_score = (w2, sr2), s2
+        log.info("quality gate: %r heard=%r first=%.2f best=%.2f takes=%d", spoken_text[:40], heard[:40], first, best_score, k + 1)
+        return best
+    except Exception:  # noqa: BLE001 - the gate must never turn a good request into an error
+        log.exception("quality gate failed - using the first take")
+        return wav, sr
 
 
 def synth(voice: dict, text: str, speed: float, seed: Optional[int], opts: Optional[dict] = None) -> tuple[np.ndarray, int]:
@@ -1037,6 +1100,8 @@ class VoiceSettings(BaseModel):
     fade_out: Optional[float] = Field(default=0.0, ge=0.0, le=10.0)    # seconds: fade the end of the whole audio to silence
     cfg_value: Optional[float] = Field(default=None, ge=1.0, le=3.0)
     inference_timesteps: Optional[int] = Field(default=None, ge=1, le=50)
+    quality_gate: Optional[bool] = False                               # listen to each piece with Whisper, redo it on another seed if the words are wrong
+    quality_retries: Optional[int] = Field(default=None, ge=1, le=5)
 
 
 class TTSRequest(BaseModel):
@@ -1080,6 +1145,7 @@ async def _run_tts_voice(voice: dict, voice_id: str, body: TTSRequest, output_fo
         {
             "control": vs.control, "ambience": vs.ambience, "ambience_db": vs.ambience_db, "fade_out": vs.fade_out or None,
             "cfg_value": vs.cfg_value, "inference_timesteps": vs.inference_timesteps,
+            "quality_gate": bool(vs.quality_gate) or None, "quality_retries": vs.quality_retries if vs.quality_gate else None,
             "lora": body.lora,
         }
         if vs else {"lora": body.lora}

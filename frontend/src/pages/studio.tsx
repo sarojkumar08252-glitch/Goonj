@@ -32,6 +32,7 @@ export default function Studio() {
   const [ambienceDb, setAmbienceDb] = useState(-30)
   const [fadeOut, setFadeOut] = useState(0)
   const [cfg, setCfg] = useState(1.5)
+  const [qualityGate, setQualityGate] = useState(false)
   const [steps, setSteps] = useState(10)
   const [fmt, setFmt] = useState<"mp3" | "wav">(localStorage.getItem("goonj_format") === "wav" ? "wav" : "mp3")
   const [audioExt, setAudioExt] = useState<"mp3" | "wav">("mp3")
@@ -78,6 +79,7 @@ export default function Studio() {
     if (ambience) { vs.ambience = true; vs.ambience_db = ambienceDb }
     if (fadeOut > 0) vs.fade_out = fadeOut
     if (cfg !== 1.5) vs.cfg_value = cfg
+    if (qualityGate) vs.quality_gate = true
     if (steps !== 10) vs.inference_timesteps = steps
     const body: Record<string, unknown> = { text, voice_settings: vs, seed: randomSeed ? Math.floor(Math.random() * 2 ** 32) : seed }
     setBusy(true)
@@ -182,6 +184,9 @@ export default function Studio() {
             <details className="rounded-2xl border px-4 py-3">
               <summary className="cursor-pointer list-none text-sm font-medium">Advanced</summary>
               <div className="mt-5 space-y-5">
+                <Field label="Quality check (slower)" hint="Listens to each line with Whisper and redoes it on another seed when the words come out wrong (names, mumbling, repeats). Turn on only when the audio is not good - it makes a request about 2-4x slower.">
+                  <div className="flex items-center gap-2 text-sm">Off <Switch checked={qualityGate} onCheckedChange={setQualityGate} /> On</div>
+                </Field>
                 <SliderRow label="CFG guidance" value={cfg} onChange={setCfg} min={1} max={3} step={0.1} fmt={(v) => v.toFixed(1)} />
                 <SliderRow label="Inference steps" value={steps} onChange={setSteps} min={1} max={50} step={1} fmt={(v) => String(v)} />
                 <Field label="Seed" hint="Keep fixed for a consistent voice across lines. Random gives a new take each time.">
